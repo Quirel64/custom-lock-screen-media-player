@@ -4,8 +4,9 @@ import MediaTestPlayerArena from "./components/MediaTestPlayerArena";
 import MediaTestPlayerArchive from "./components/MediaTestPlayerArchive";
 import MediaTestPlayerFreezeExact from "./components/MediaTestPlayerFreezeExact";
 import MediaTestPlayerMainCopy from "./components/MediaTestPlayerMainCopy";
+import GainHarness from "./components/GainHarness";
 
-type ActiveMode = "anchor" | "freeze" | "arena" | "archive" | "maincopy";
+type ActiveMode = "anchor" | "freeze" | "arena" | "archive" | "maincopy" | "gain";
 
 const LAST_TAB_KEY = "lock-last-tab";
 
@@ -19,7 +20,8 @@ function loadLastTab(): ActiveMode {
       raw === "freeze" ||
       raw === "arena" ||
       raw === "archive" ||
-      raw === "maincopy"
+      raw === "maincopy" ||
+      raw === "gain"
     ) {
       return raw;
     }
@@ -55,7 +57,9 @@ export default function App() {
             <strong className="text-white/80">anchor handoff / single-element freeze</strong>,{" "}
             <strong className="text-sky-300">Freeze Exact (check it out — single-element rate 0)</strong>,{" "}
             <strong className="text-violet-300">Arena same-element (silent WAV swap, HOLD_RATE 1e-9)</strong> and{" "}
-            <strong className="text-violet-300/70">Arena 26.2 (archived, flag-free baseline)</strong>.
+            <strong className="text-violet-300/70">Arena 26.2 (archived, flag-free baseline)</strong>. The{" "}
+            <strong className="text-cyan-300">Gain harness</strong> is a deliberately minimal
+            one-element Web Audio isolation test, not the app engine.
           </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <button
@@ -88,6 +92,12 @@ export default function App() {
             >
               Main player (carbon copy)
             </button>
+            <button
+              onClick={() => setMode("gain")}
+              className={`rounded-full px-4 py-2 text-xs font-semibold ${mode === "gain" ? "bg-cyan-500 text-white" : "bg-white/10 text-white/60 hover:bg-white/20"}`}
+            >
+              Gain harness (Web Audio)
+            </button>
           </div>
           <p className="mt-2 text-xs text-white/40">
             <span className="text-emerald-300">Anchor</span>: two elements, silent WAV handoff.{" "}
@@ -100,7 +110,9 @@ export default function App() {
           </p>
         </header>
 
-        {mode === "arena" ? (
+        {mode === "gain" ? (
+          <GainHarness />
+        ) : mode === "arena" ? (
           <MediaTestPlayerArena />
         ) : mode === "archive" ? (
           <MediaTestPlayerArchive />
@@ -113,7 +125,48 @@ export default function App() {
         )}
 
         <footer className="mt-10 rounded-2xl border border-white/10 bg-white/5 p-5 text-sm leading-relaxed text-white/60">
-          {mode === "freeze" ? (
+          {mode === "gain" ? (
+            <>
+              <h2 className="mb-2 text-sm font-semibold text-white/80">
+                Gain harness — what this tab tests
+              </h2>
+              <p className="mb-3">
+                This is the isolation test for the Safari 27 Web Audio bugs. It
+                uses <strong className="text-cyan-300">one &lt;audio&gt; element</strong>,{" "}
+                <strong className="text-cyan-300">one file</strong>, and{" "}
+                <strong className="text-cyan-300">no app engine</strong>: no silent
+                anchor, no OPFS/IndexedDB, no zustand store, no thumbnails, and
+                no main-player MediaSession code. The only switch is{" "}
+                <code className="text-cyan-300">element.volume</code> vs{" "}
+                <code className="text-cyan-300">
+                  createMediaElementSource → GainNode → destination
+                </code>
+                .
+              </p>
+              <ol className="list-decimal space-y-2 pl-5">
+                <li>
+                  <strong className="text-white/80">Native baseline</strong> — play,
+                  seek while playing, pause → seek → play, then swap to a second
+                  file. On iOS the gain slider does nothing here; that is expected.
+                </li>
+                <li>
+                  <strong className="text-white/80">Web Audio</strong> — repeat the
+                  same steps. Check whether seeks/resumes replay the file start,
+                  whether src swaps crackle, and whether a large file freezes.
+                </li>
+                <li>
+                  <strong className="text-white/80">MediaSession</strong> — only after
+                  the in-app baseline. Turn it on, lock the phone, and repeat
+                  pause/resume/seek from the lock screen.
+                </li>
+              </ol>
+              <p className="mt-3 text-xs text-cyan-200/80">
+                If Web Audio fails here, the API is the problem. If this tab is
+                clean but the main player fails, the bug is in the app layer.
+                Use <strong>Copy</strong> in the harness log to save the run.
+              </p>
+            </>
+          ) : mode === "freeze" ? (
             <>
               <h2 className="mb-2 text-sm font-semibold text-white/80">
                 Freeze Exact — verbatim from `check it out` (what this tab tests)
