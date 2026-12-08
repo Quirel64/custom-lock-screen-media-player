@@ -16,6 +16,7 @@ import type { ChangeEvent } from "react";
  */
 
 type Route = "native" | "web-audio";
+type SeekMode = "in-place" | "rebuild";
 type SessionChoice = "playback" | "transient" | "unset";
 
 interface ContextInfo {
@@ -90,8 +91,11 @@ export default function GainHarness() {
   const gainValueRef = useRef(0.5);
   const lastTimeLogRef = useRef(0);
   const lastGainLogRef = useRef(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const pendingAutoplayRef = useRef(false);
 
   const [route, setRoute] = useState<Route>("native");
+  const [seekMode, setSeekMode] = useState<SeekMode>("in-place");
   const [engineKey, setEngineKey] = useState(0);
   const [gain, setGain] = useState(0.5);
   const [files, setFiles] = useState<File[]>([]);
@@ -336,6 +340,43 @@ export default function GainHarness() {
           Number.isFinite(element.duration) ? element.duration.toFixed(2) : "?"
         }s`,
       );
+
+      // Rebuild-seek mode: the new element/graph loads from 0, then jumps to
+      // the requested target. Wait for seeked before playing so the tap sees a
+      // fresh element that has already settled at the target.
+      const pending = pendingSeekRef.current;
+      if (pending !== null) {
+        pendingSeekRef.current = null;
+        const autoplay = pendingAutoplayRef.current;
+        pendingAutoplayRef.current = false;
+        const target = Math.max(
+          0,
+          Math.min(element.duration - 0.05, pending),
+        );
+        logIfAlive(`rebuild seek applying ${target.toFixed(2)}s`);
+        const resumeAfterSeek = () => {
+          if (!alive) return;
+          if (autoplay) {
+            void element
+              .play()
+              .then(() => logIfAlive("rebuild seek autoplay resolved"))
+              .catch((error) =>
+                logIfAlive(`rebuild seek autoplay rejected: ${String(error)}`),
+              );
+          }
+        };
+        if (Math.abs(element.currentTime - target) < 0.01) {
+          logIfAlive("rebuild seek target is already 0 — no seek event needed");
+          resumeAfterSeek();
+        } else {
+          const onSeekedOnce = () => {
+            element.removeEventListener("seeked", onSeekedOnce);
+            resumeAfterSeek();
+          };
+          element.addEventListener("seeked", onSeekedOnce, { once: true });
+          element.currentTime = target;
+        }
+      }
     };
     const onDurationChange = () => {
       if (!alive) return;
@@ -472,9 +513,15 @@ export default function GainHarness() {
     };
   }, [route, engineKey, log, loadFile]);
 
+  const clearPendingSeek = () => {
+    pendingSeekRef.current = null;
+    pendingAutoplayRef.current = false;
+  };
+
   const onFiles = (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? []);
     if (selected.length === 0) return;
+    clearPendingSeek();
     setFiles(selected);
     setFileIndex(0);
     fileIndexRef.current = 0;
@@ -542,10 +589,22 @@ export default function GainHarness() {
         return;
       }
       const target = Math.max(0, Math.min(element.duration - 0.05, time));
+      const wasPlaying = !element.paused;
+
+      if (seekMode === "rebuild") {
+        pendingSeekRef.current = target;
+        pendingAutoplayRef.current = wasPlaying;
+        log(
+          `rebuild seek -> ${target.toFixed(2)}s (wasPlaying=${wasPlaying}); fresh element + graph`,
+        );
+        setEngineKey((key) => key + 1);
+        return;
+      }
+
       element.currentTime = target;
       log(`seek -> ${target.toFixed(2)}s`);
     },
-    [log],
+    [log, seekMode],
   );
 
   const seekBy = useCallback(
@@ -562,6 +621,7 @@ export default function GainHarness() {
       log("select 2+ files to test a src swap");
       return;
     }
+    clearPendingSeek();
     const next = (fileIndexRef.current + 1) % files.length;
     const wasPlaying = audioRef.current ? !audioRef.current.paused : false;
     log(`next file -> ${files[next].name} (wasPlaying=${wasPlaying})`);
@@ -570,8 +630,16 @@ export default function GainHarness() {
 
   const changeRoute = (next: Route) => {
     if (next === route) return;
+    clearPendingSeek();
     log(`route -> ${next} (rebuilding element; position resets)`);
     setRoute(next);
+  };
+
+  const changeSeekMode = (next: SeekMode) => {
+    if (next === seekMode) return;
+    clearPendingSeek();
+    log(`seek mode -> ${next}`);
+    setSeekMode(next);
   };
 
   const changeSession = (choice: SessionChoice) => {
@@ -689,6 +757,49 @@ export default function GainHarness() {
     }
   }, [fileIndex, mediaSessionOn]);
 
+  const dumpState = () => {
+    const element = audioRef.current;
+    if (!element) {
+      log("state dump: no audio element");
+      return;
+    }
+    const context = contextRef.current;
+    const node = gainNodeRef.current;
+    const ranges: string[] = [];
+    try {
+      for (let i = 0; i < element.buffered.length; i += 1) {
+        ranges.push(
+          `${element.buffered.start(i).toFixed(1)}-${element.buffered
+            .end(i)
+            .toFixed(1)}`,
+        );
+      }
+    } catch {
+      /* ignore */
+    }
+    const error = element.error;
+    const decoded = (
+      element as HTMLAudioElement & {
+        webkitAudioDecodedByteCount?: number;
+      }
+    ).webkitAudioDecodedByteCount;
+    log(
+      `state: paused=${element.paused} readyState=${element.readyState} networkState=${
+        element.networkState
+      } duration=${
+        Number.isFinite(element.duration) ? element.duration.toFixed(2) : "?"
+      } currentTime=${element.currentTime.toFixed(2)} volume=${element.volume} muted=${
+        element.muted
+      } rate=${element.playbackRate} error=${
+        error ? `${error.code}:${error.message}` : "none"
+      } decodedBytes=${decoded ?? "n/a"} ctx=${
+        context?.state ?? "none"
+      } gain=${node ? node.gain.value.toFixed(2) : "n/a"} buffered=${
+        ranges.join(", ") || "none"
+      }`,
+    );
+  };
+
   const copyLog = async () => {
     try {
       await navigator.clipboard.writeText(logs.join("\n"));
@@ -769,6 +880,14 @@ export default function GainHarness() {
           </div>
 
           <div ref={hostRef} className="mt-4" />
+          <p className="mt-1 text-[11px] leading-relaxed text-white/40">
+            The bar above is the browser's native &lt;audio controls&gt;, not part
+            of this harness. When routed, its mute/volume buttons act on{" "}
+            <code>element.volume</code>, which iOS ignores; use the Gain slider.
+            Its speed menu changes <code>playbackRate</code> and still works.
+            Dragging that scrubber pauses while you drag, which is why it does
+            not reproduce the seek-while-playing repeat.
+          </p>
 
           <div className="mt-4 flex flex-wrap gap-2">
             <button type="button" onClick={() => void togglePlay()} className={buttonClass}>
@@ -794,6 +913,7 @@ export default function GainHarness() {
             <button
               type="button"
               onClick={() => {
+                clearPendingSeek();
                 log("rebuild engine (fresh element + graph)");
                 setEngineKey((key) => key + 1);
               }}
@@ -801,6 +921,28 @@ export default function GainHarness() {
             >
               Rebuild engine
             </button>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <label className="text-xs font-medium text-white/60">
+              Seek mode
+              <select
+                value={seekMode}
+                onChange={(event) =>
+                  changeSeekMode(event.target.value as SeekMode)
+                }
+                className="mt-1 block rounded-md border border-white/10 bg-black/40 px-2 py-1.5 text-xs text-white/80"
+              >
+                <option value="in-place">in-place currentTime</option>
+                <option value="rebuild">rebuild element + graph at target</option>
+              </select>
+            </label>
+            <p className="max-w-md text-[11px] leading-relaxed text-white/40">
+              Rebuild mode tears down the element and AudioContext on every seek,
+              loads the same file, jumps to the target, then resumes. It costs a
+              short gap. If it removes the repeat, Web Audio is salvageable; if
+              not, the tap bug follows the new element too.
+            </p>
           </div>
 
           <div className="mt-4">
@@ -899,6 +1041,13 @@ export default function GainHarness() {
             </label>
             <button
               type="button"
+              onClick={dumpState}
+              className={buttonClass}
+            >
+              Dump state
+            </button>
+            <button
+              type="button"
               onClick={() => window.location.reload()}
               className={buttonClass}
             >
@@ -924,11 +1073,20 @@ export default function GainHarness() {
             </li>
             <li>
               <strong className="text-white/80">Web Audio:</strong> repeat the
-              same steps with the graph enabled.
+              same steps with the graph enabled. This is the failing step: seek
+              while playing repeats the file start.
+            </li>
+            <li>
+              <strong className="text-white/80">Rebuild-seek attempt:</strong>{" "}
+              switch Seek mode to <code>rebuild element + graph at target</code>,
+              then repeat +10s / 50% while playing. Does the repeat disappear, or
+              does the fresh element still replay?
             </li>
             <li>
               <strong className="text-white/80">Large file:</strong> load a
-              100 MB+ file, play, seek, and watch for a freeze.
+              100 MB+ file, play, seek, and press <strong>Dump state</strong> in
+              both Native and Web Audio. Compare whether the same file has audio
+              on the native path.
             </li>
             <li>
               <strong className="text-white/80">Lock screen:</strong> enable
@@ -937,7 +1095,9 @@ export default function GainHarness() {
             </li>
             <li>
               <strong className="text-white/80">PWA:</strong> install this test
-              app and repeat the Web Audio steps in standalone mode.
+              app and repeat the Web Audio steps in standalone mode. Also test a
+              paused seek with the custom +10s button, not just the native
+              scrubber.
             </li>
           </ol>
         </section>
