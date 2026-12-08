@@ -165,7 +165,8 @@ export default function App() {
                 clean but the main player fails, the bug is in the app layer.
                 Use <strong>Copy</strong> in the harness log to save the run.
                 If seek-while-playing repeats, try{" "}
-                <strong>Seek mode → rebuild element + graph at target</strong>{" "}
+                <strong>Seek mode → pause → seek → resume (same element)</strong>{" "}
+                first, then <strong>rebuild element + graph at target</strong>,
                 before declaring Web Audio dead.
               </p>
             </>

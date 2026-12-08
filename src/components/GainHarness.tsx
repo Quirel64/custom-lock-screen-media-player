@@ -16,7 +16,7 @@ import type { ChangeEvent } from "react";
  */
 
 type Route = "native" | "web-audio";
-type SeekMode = "in-place" | "rebuild";
+type SeekMode = "in-place" | "pause-resume" | "rebuild";
 type SessionChoice = "playback" | "transient" | "unset";
 
 interface ContextInfo {
@@ -93,6 +93,7 @@ export default function GainHarness() {
   const lastGainLogRef = useRef(0);
   const pendingSeekRef = useRef<number | null>(null);
   const pendingAutoplayRef = useRef(false);
+  const resumeSeekRef = useRef(false);
 
   const [route, setRoute] = useState<Route>("native");
   const [seekMode, setSeekMode] = useState<SeekMode>("in-place");
@@ -516,6 +517,7 @@ export default function GainHarness() {
   const clearPendingSeek = () => {
     pendingSeekRef.current = null;
     pendingAutoplayRef.current = false;
+    resumeSeekRef.current = false;
   };
 
   const onFiles = (event: ChangeEvent<HTMLInputElement>) => {
@@ -590,6 +592,49 @@ export default function GainHarness() {
       }
       const target = Math.max(0, Math.min(element.duration - 0.05, time));
       const wasPlaying = !element.paused;
+
+      if (seekMode === "pause-resume") {
+        if (resumeSeekRef.current) {
+          log(
+            `pause→seek ignored: previous seek still settling (${target.toFixed(
+              2,
+            )}s)`,
+          );
+          return;
+        }
+
+        if (!wasPlaying) {
+          // Already paused — this is the native-scrubber case, which is clean.
+          element.currentTime = target;
+          log(`seek -> ${target.toFixed(2)}s (was paused)`);
+          return;
+        }
+
+        if (Math.abs(element.currentTime - target) < 0.01) {
+          log(`pause→seek skipped: already at ${target.toFixed(2)}s`);
+          return;
+        }
+
+        resumeSeekRef.current = true;
+        log(
+          `pause→seek -> ${target.toFixed(2)}s (wasPlaying=true); same element`,
+        );
+        const onSeeked = () => {
+          element.removeEventListener("seeked", onSeeked);
+          resumeSeekRef.current = false;
+          if (audioRef.current !== element) return;
+          void element
+            .play()
+            .then(() => log("pause→seek resume resolved"))
+            .catch((error) =>
+              log(`pause→seek resume rejected: ${String(error)}`),
+            );
+        };
+        element.addEventListener("seeked", onSeeked, { once: true });
+        element.pause();
+        element.currentTime = target;
+        return;
+      }
 
       if (seekMode === "rebuild") {
         pendingSeekRef.current = target;
@@ -934,14 +979,21 @@ export default function GainHarness() {
                 className="mt-1 block rounded-md border border-white/10 bg-black/40 px-2 py-1.5 text-xs text-white/80"
               >
                 <option value="in-place">in-place currentTime</option>
+                <option value="pause-resume">
+                  pause → seek → resume (same element)
+                </option>
                 <option value="rebuild">rebuild element + graph at target</option>
               </select>
             </label>
             <p className="max-w-md text-[11px] leading-relaxed text-white/40">
-              Rebuild mode tears down the element and AudioContext on every seek,
-              loads the same file, jumps to the target, then resumes. It costs a
-              short gap. If it removes the repeat, Web Audio is salvageable; if
-              not, the tap bug follows the new element too.
+              <strong className="text-white/60">pause → seek → resume</strong>{" "}
+              keeps the same element and graph, but pauses, jumps, waits for{" "}
+              <code>seeked</code>, then plays. This is what the native scrubber
+              does, and it is the mechanism that made rebuild mode work — without
+              the teardown cost. If this is clean, Web Audio is viable.{" "}
+              <strong className="text-white/60">Rebuild</strong> additionally
+              tears down the element and AudioContext on every seek, which caused
+              the ear-piercers, 1 s stalls, and dead audio session.
             </p>
           </div>
 
@@ -1077,16 +1129,26 @@ export default function GainHarness() {
               while playing repeats the file start.
             </li>
             <li>
+              <strong className="text-white/80">Pause-seek attempt:</strong>{" "}
+              switch Seek mode to <code>pause → seek → resume (same element)</code>
+              , then repeat +10s / 50% while playing. This is the decisive test:
+              the rebuild run showed pausing around the seek kills the repeat, so
+              this checks whether the same element is clean without the teardown
+              cost (no ear-piercers, no stall, no dead session).
+            </li>
+            <li>
               <strong className="text-white/80">Rebuild-seek attempt:</strong>{" "}
-              switch Seek mode to <code>rebuild element + graph at target</code>,
-              then repeat +10s / 50% while playing. Does the repeat disappear, or
-              does the fresh element still replay?
+              only if pause-seek still fails. Switch Seek mode to{" "}
+              <code>rebuild element + graph at target</code> to confirm the repeat
+              is gone, but note it is not shippable: ear-piercers, 1 s stalls,
+              and the audio session dies on the lock screen.
             </li>
             <li>
               <strong className="text-white/80">Large file:</strong> load a
               100 MB+ file, play, seek, and press <strong>Dump state</strong> in
-              both Native and Web Audio. Compare whether the same file has audio
-              on the native path.
+              both Native and Web Audio. Native should stay <code>readyState=4</code>
+              ; under Web Audio check whether <code>readyState</code> drops to
+              <code>1</code> after a seek.
             </li>
             <li>
               <strong className="text-white/80">Lock screen:</strong> enable
