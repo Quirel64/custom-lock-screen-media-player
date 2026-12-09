@@ -94,9 +94,13 @@ export default function GainHarness() {
   const pendingSeekRef = useRef<number | null>(null);
   const pendingAutoplayRef = useRef(false);
   const resumeSeekRef = useRef(false);
+  const autoPlayRef = useRef(false);
+  const seekStartedAtRef = useRef(0);
+  const resumeDelayRef = useRef(40);
 
   const [route, setRoute] = useState<Route>("native");
   const [seekMode, setSeekMode] = useState<SeekMode>("in-place");
+  const [resumeDelay, setResumeDelay] = useState(40);
   const [engineKey, setEngineKey] = useState(0);
   const [gain, setGain] = useState(0.5);
   const [files, setFiles] = useState<File[]>([]);
@@ -399,7 +403,10 @@ export default function GainHarness() {
     const onPlay = () => {
       if (!alive) return;
       setIsPlaying(true);
-      logIfAlive(`play @ ${element.currentTime.toFixed(2)}s (${route})`);
+      const who = autoPlayRef.current ? "auto-resume" : "user";
+      logIfAlive(
+        `play @ ${element.currentTime.toFixed(2)}s (${route}, ${who})`,
+      );
     };
     const onPause = () => {
       if (!alive) return;
@@ -408,12 +415,21 @@ export default function GainHarness() {
     };
     const onSeeking = () => {
       if (!alive) return;
+      seekStartedAtRef.current = performance.now();
       logIfAlive(`seeking -> ${element.currentTime.toFixed(2)}s`);
     };
     const onSeeked = () => {
       if (!alive) return;
       setCurrentTime(element.currentTime);
-      logIfAlive(`seeked @ ${element.currentTime.toFixed(2)}s`);
+      const took = seekStartedAtRef.current
+        ? Math.round(performance.now() - seekStartedAtRef.current)
+        : 0;
+      seekStartedAtRef.current = 0;
+      logIfAlive(
+        `seeked @ ${element.currentTime.toFixed(2)}s${
+          took ? ` (${took}ms)` : ""
+        }`,
+      );
     };
     const onEnded = () => {
       if (alive) logIfAlive("ended");
@@ -604,7 +620,7 @@ export default function GainHarness() {
         }
 
         if (!wasPlaying) {
-          // Already paused — this is the native-scrubber case, which is clean.
+          // Already paused — just jump; no resume needed.
           element.currentTime = target;
           log(`seek -> ${target.toFixed(2)}s (was paused)`);
           return;
@@ -616,21 +632,56 @@ export default function GainHarness() {
         }
 
         resumeSeekRef.current = true;
+        const startedAt = performance.now();
+        const delay = Math.max(0, Math.min(1000, resumeDelayRef.current));
         log(
-          `pause→seek -> ${target.toFixed(2)}s (wasPlaying=true); same element`,
+          `pause→seek -> ${target.toFixed(2)}s (wasPlaying=true); same element, resume delay ${delay}ms`,
         );
-        const onSeeked = () => {
-          element.removeEventListener("seeked", onSeeked);
-          resumeSeekRef.current = false;
+
+        let settled = false;
+        let watcher = 0;
+
+        const resume = (reason: string) => {
+          if (!element.paused) return; // user already resumed; don't double up
           if (audioRef.current !== element) return;
+          autoPlayRef.current = true;
           void element
             .play()
-            .then(() => log("pause→seek resume resolved"))
+            .then(() => log(`pause→seek resume resolved (${reason})`))
             .catch((error) =>
-              log(`pause→seek resume rejected: ${String(error)}`),
-            );
+              log(`pause→seek resume rejected (${reason}): ${String(error)}`),
+            )
+            .finally(() => {
+              autoPlayRef.current = false;
+            });
         };
-        element.addEventListener("seeked", onSeeked, { once: true });
+
+        const finish = (reason: string) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(watcher);
+          element.removeEventListener("seeked", onSeekedLocal);
+          resumeSeekRef.current = false;
+          if (audioRef.current !== element) return;
+          const waited = Math.round(performance.now() - startedAt);
+          log(`pause→seek ready (${reason}) after ${waited}ms; resuming`);
+          if (delay === 0) {
+            resume(reason);
+          } else {
+            window.setTimeout(() => resume(reason), delay);
+          }
+        };
+
+        const onSeekedLocal = () => finish("seeked");
+        element.addEventListener("seeked", onSeekedLocal, { once: true });
+
+        watcher = window.setTimeout(() => {
+          if (settled) return;
+          log(
+            "pause→seek still waiting for seeked after 1000ms — leaving it paused until the seek lands (big file?)",
+          );
+        }, 1000);
+
         element.pause();
         element.currentTime = target;
         return;
@@ -985,15 +1036,35 @@ export default function GainHarness() {
                 <option value="rebuild">rebuild element + graph at target</option>
               </select>
             </label>
+            <label className="text-xs font-medium text-white/60">
+              Resume delay: {resumeDelay}ms
+              <input
+                type="range"
+                min={0}
+                max={300}
+                step={10}
+                value={resumeDelay}
+                onChange={(event) => {
+                  const next = Number(event.target.value);
+                  resumeDelayRef.current = next;
+                  setResumeDelay(next);
+                }}
+                className="mt-1 block w-40 accent-cyan-400"
+              />
+            </label>
             <p className="max-w-md text-[11px] leading-relaxed text-white/40">
               <strong className="text-white/60">pause → seek → resume</strong>{" "}
               keeps the same element and graph, but pauses, jumps, waits for{" "}
-              <code>seeked</code>, then plays. This is what the native scrubber
-              does, and it is the mechanism that made rebuild mode work — without
-              the teardown cost. If this is clean, Web Audio is viable.{" "}
-              <strong className="text-white/60">Rebuild</strong> additionally
-              tears down the element and AudioContext on every seek, which caused
-              the ear-piercers, 1 s stalls, and dead audio session.
+              <code>seeked</code>, optionally waits the{" "}
+              <strong className="text-white/60">resume delay</strong>, then plays.
+              Resuming only after <code>seeked</code> is what avoids the repeat,
+              so do not expect the button to unpause before the seek lands.
+              <br />
+              <span className="text-amber-200/70">
+                Only the app buttons and lock-screen (MediaSession) seeks use this
+                path. Dragging the native bar below is not wrapped and will still
+                repeat — that control does not exist in the real app.
+              </span>
             </p>
           </div>
 
@@ -1131,10 +1202,20 @@ export default function GainHarness() {
             <li>
               <strong className="text-white/80">Pause-seek attempt:</strong>{" "}
               switch Seek mode to <code>pause → seek → resume (same element)</code>
-              , then repeat +10s / 50% while playing. This is the decisive test:
-              the rebuild run showed pausing around the seek kills the repeat, so
-              this checks whether the same element is clean without the teardown
-              cost (no ear-piercers, no stall, no dead session).
+              , then press +10s / 50% while playing. Use the app buttons or the
+              lock screen only — <em>not</em> the native bar. Read the log:{" "}
+              <code>pause→seek ready (seeked) after Nms</code>,{" "}
+              <code>play @ … (web-audio, auto-resume)</code>, and{" "}
+              <code>seeked @ … (Nms)</code>. If a seek takes seconds, the element
+              stays paused on purpose until it lands; that is not a failed
+              resume. A <code>play @ … (user)</code> line means the resume came
+              from a tap, not the harness.
+            </li>
+            <li>
+              <strong className="text-white/80">Resume delay:</strong> if
+              auto-resume is flaky, raise the delay (try 0, 40, 100, 200 ms) and
+              repeat the same button seeks. This tests whether resuming too soon
+              after <code>seeked</code> is the trigger.
             </li>
             <li>
               <strong className="text-white/80">Rebuild-seek attempt:</strong>{" "}
