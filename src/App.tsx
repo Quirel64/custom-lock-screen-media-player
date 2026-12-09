@@ -130,6 +130,14 @@ export default function App() {
               <h2 className="mb-2 text-sm font-semibold text-white/80">
                 Gain harness — what this tab tests
               </h2>
+              <p className="mb-3 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-100">
+                <strong>Verdict (2026-12-09): negative.</strong> Even with pause →
+                seek → wait <code>seeked</code> → resume, iOS stalled seeks (68 s
+                for a 7 MB file, 313 s for 382 MB), resumed to silence, and kept
+                later playback silent until the graph was rebuilt — which brought
+                the replay back. Web Audio is not usable for iOS playback. This
+                tab is kept only as a record.
+              </p>
               <p className="mb-3">
                 This is the isolation test for the Safari 27 Web Audio bugs. It
                 uses <strong className="text-cyan-300">one &lt;audio&gt; element</strong>,{" "}
