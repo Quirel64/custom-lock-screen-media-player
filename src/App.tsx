@@ -5,7 +5,7 @@ import MediaTestPlayerArchive from "./components/MediaTestPlayerArchive";
 import MediaTestPlayerFreezeExact from "./components/MediaTestPlayerFreezeExact";
 import MediaTestPlayerMainCopy from "./components/MediaTestPlayerMainCopy";
 import GainHarness from "./components/GainHarness";
-import AudioAdjusterSpike from "./components/AudioAdjusterSpike";
+import AudioAdjusterTool from "./components/AudioAdjusterTool";
 
 type ActiveMode =
   | "anchor"
@@ -111,7 +111,7 @@ export default function App() {
               onClick={() => setMode("adjuster")}
               className={`rounded-full px-4 py-2 text-xs font-semibold ${mode === "adjuster" ? "bg-amber-500 text-white" : "bg-white/10 text-white/60 hover:bg-white/20"}`}
             >
-              Audio adjuster spike
+              Audio adjuster
             </button>
           </div>
           <p className="mt-2 text-xs text-white/40">
@@ -128,7 +128,7 @@ export default function App() {
         {mode === "gain" ? (
           <GainHarness />
         ) : mode === "adjuster" ? (
-          <AudioAdjusterSpike />
+          <AudioAdjusterTool />
         ) : mode === "arena" ? (
           <MediaTestPlayerArena />
         ) : mode === "archive" ? (
@@ -198,44 +198,32 @@ export default function App() {
           ) : mode === "adjuster" ? (
             <>
               <h2 className="mb-2 text-sm font-semibold text-white/80">
-                Audio adjuster spike — what this tab tests
+                Audio adjuster — what this tab does
               </h2>
               <p className="mb-3">
-                This proves whether a future per-track volume tool can{" "}
-                <strong className="text-amber-300">bake a level into a file</strong>{" "}
-                entirely on the device, using offline decoding instead of the
-                Web Audio playback tap that failed. The path is{" "}
+                Bakes a per-file gain into an MP3{" "}
+                <strong className="text-amber-300">entirely on the device</strong>,
+                using offline decoding instead of the Web Audio playback tap that
+                failed. The path is{" "}
                 <code className="text-amber-300">
-                  File → decodeAudioData → scale samples → WAV/MP3 → &lt;audio&gt;
+                  File → decodeAudioData → scale samples → MP3 → download
                 </code>
                 . No OPFS, IndexedDB, store, or main-engine code is involved.
               </p>
-              <ol className="list-decimal space-y-2 pl-5">
-                <li>
-                  <strong className="text-white/80">Decode</strong> a normal song
-                  and read the time / channel count / sample rate in the log. A
-                  5-hour compilation will likely fail: decoded PCM is held fully
-                  in memory.
-                </li>
-                <li>
-                  <strong className="text-white/80">Export at 50%</strong> and play
-                  the generated WAV. Confirm it is actually quieter and that
-                  seeking/pausing it is clean (no replay bug — there is no tap).
-                </li>
-                <li>
-                  <strong className="text-white/80">Export MP3</strong> and compare
-                  size / encode time. If MP3 is practical on the phone, the tool is
-                  viable; WAV alone is usually too large for a library.
-                </li>
-                <li>
-                  <strong className="text-white/80">Probe codecs</strong> to see
-                  whether WebCodecs AAC/Opus/MP3 encoding is available, which
-                  would be faster than a JS encoder.
-                </li>
-              </ol>
-              <p className="mt-3 text-xs text-amber-200/80">
-                Run this on iPhone Safari <em>and</em> the installed PWA. The
-                main app stays untouched until we know the answer.
+              <p className="mb-3 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-100">
+                <strong>Device results (2026-12-10):</strong> a 3.5 min track
+                decodes in ~11 s and exports a ~5 MB MP3 with the gain preserved
+                in VLC and the main player. AAC-LC and Opus are supported on
+                iPhone Safari. Multi-hour files are not viable: a 5.5 h file was
+                silently truncated at ~500 MB decoded (~23 min) and a full
+                attempt crashed the tab. The tool therefore estimates decoded
+                size from metadata, skips oversized files, and rejects a decode
+                whose duration is shorter than the metadata.
+              </p>
+              <p className="text-xs text-amber-200/80">
+                Keep the app in the foreground while processing. The Screen Wake
+                Lock helps, but iOS can still suspend a backgrounded tab and cut
+                a decode short. Test on iPhone Safari and the installed PWA.
               </p>
             </>
           ) : mode === "freeze" ? (
