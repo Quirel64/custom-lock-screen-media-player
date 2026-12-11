@@ -37,6 +37,8 @@ interface Job {
   file: File;
   metaDuration: number | null;
   estPcmMb: number | null;
+  hasVideo: boolean;
+  gain: number;
   status: JobStatus;
   message: string;
   progress: number;
@@ -76,19 +78,36 @@ function estimatePcmMb(durationSeconds: number): number {
   return (durationSeconds * 44100 * 2 * 4) / (1024 * 1024);
 }
 
-function probeDuration(file: File): Promise<number> {
+function stem(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
+}
+
+interface MediaInfo {
+  duration: number;
+  hasVideo: boolean;
+}
+
+function probeMedia(file: File): Promise<MediaInfo> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
-    const audio = document.createElement("audio");
-    audio.preload = "metadata";
-    audio.src = url;
-    audio.onloadedmetadata = () => {
-      const duration = audio.duration;
+    // A <video> element still loads audio-only files; videoWidth > 0 tells us
+    // whether encoding to MP3 would drop a real video track.
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    video.src = url;
+    video.onloadedmetadata = () => {
+      const duration = video.duration;
+      const hasVideo = video.videoWidth > 0 || video.videoHeight > 0;
       URL.revokeObjectURL(url);
-      if (Number.isFinite(duration) && duration > 0) resolve(duration);
-      else reject(new Error("invalid duration"));
+      if (Number.isFinite(duration) && duration > 0) {
+        resolve({ duration, hasVideo });
+      } else {
+        reject(new Error("invalid duration"));
+      }
     };
-    audio.onerror = () => {
+    video.onerror = () => {
       URL.revokeObjectURL(url);
       reject(new Error("metadata load failed"));
     };
@@ -155,7 +174,10 @@ export default function AudioAdjusterTool() {
   const [jobs, setJobsState] = useState<Job[]>([]);
   const [gain, setGain] = useState(1);
   const [running, setRunning] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
+  const [activeSeconds, setActiveSeconds] = useState(0);
+  const [backgrounded, setBackgrounded] = useState(
+    typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
   const [preview, setPreview] = useState<Preview | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
 
@@ -219,16 +241,34 @@ export default function AudioAdjusterTool() {
 
   useEffect(() => {
     if (!running) {
-      setElapsed(0);
+      setActiveSeconds(0);
       return;
     }
-    const started = Date.now();
-    setElapsed(0);
-    const timer = window.setInterval(
-      () => setElapsed(Math.round((Date.now() - started) / 1000)),
-      500,
-    );
+    setActiveSeconds(0);
+    const timer = window.setInterval(() => {
+      // Only count seconds where the tab is actually visible; iOS freezes
+      // background tabs, so wall-clock time overstates the work done.
+      if (document.visibilityState === "visible") {
+        setActiveSeconds((value) => value + 1);
+      }
+    }, 1000);
     return () => window.clearInterval(timer);
+  }, [running]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const hidden = document.visibilityState === "hidden";
+      setBackgrounded(hidden);
+      if (!running) return;
+      if (hidden) {
+        log("App backgrounded — iOS pauses processing until you return.");
+      } else {
+        log("Foreground again — resuming the queue.");
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [running]);
 
   useEffect(() => {
@@ -251,6 +291,8 @@ export default function AudioAdjusterTool() {
         file,
         metaDuration: null,
         estPcmMb: null,
+        hasVideo: false,
+        gain: gainRef.current,
         status: "pending",
         message: "Reading metadata…",
         progress: 0,
@@ -262,12 +304,13 @@ export default function AudioAdjusterTool() {
       commit([...jobsRef.current, job]);
 
       try {
-        const duration = await probeDuration(file);
-        const est = estimatePcmMb(duration);
+        const info = await probeMedia(file);
+        const est = estimatePcmMb(info.duration);
         const tooBig = est > MAX_DECODED_MB;
         patch(id, {
-          metaDuration: duration,
+          metaDuration: info.duration,
           estPcmMb: est,
+          hasVideo: info.hasVideo,
           status: tooBig ? "skipped" : "pending",
           message: tooBig
             ? `Skipped — ~${est.toFixed(
@@ -276,9 +319,11 @@ export default function AudioAdjusterTool() {
             : "Ready",
         });
         log(
-          `${file.name}: ${secondsToClock(duration)}, ~${est.toFixed(
+          `${file.name}: ${secondsToClock(info.duration)}, ~${est.toFixed(
             0,
-          )} MB decoded${tooBig ? " — SKIPPED (too large)" : ""}`,
+          )} MB decoded${info.hasVideo ? " (has video)" : ""}${
+            tooBig ? " — SKIPPED (too large)" : ""
+          }`,
         );
       } catch (error) {
         patch(id, {
@@ -290,7 +335,8 @@ export default function AudioAdjusterTool() {
     }
   };
 
-  const processJob = async (job: Job, appliedGain: number) => {
+  const processJob = async (job: Job) => {
+    const appliedGain = job.gain;
     const decodeStarted = performance.now();
     patch(job.id, {
       status: "decoding",
@@ -378,17 +424,16 @@ export default function AudioAdjusterTool() {
       log("nothing pending — add files or clear finished ones");
       return;
     }
-    const appliedGain = gainRef.current;
     setRunning(true);
     log(
-      `processing ${pending.length} file(s) at ${Math.round(
-        appliedGain * 100,
-      )}%`,
+      `processing ${pending.length} file(s): ${pending
+        .map((job) => `${stem(job.file.name)} @ ${Math.round(job.gain * 100)}%`)
+        .join(", ")}`,
     );
     await acquireWakeLock();
     try {
       for (const job of pending) {
-        await processJob(job, appliedGain);
+        await processJob(job);
       }
     } finally {
       await releaseWakeLock();
@@ -397,11 +442,27 @@ export default function AudioAdjusterTool() {
     }
   };
 
+  const applyGainToPending = () => {
+    const next = gainRef.current;
+    commit(
+      jobsRef.current.map((job) =>
+        job.status === "pending" ? { ...job, gain: next } : job,
+      ),
+    );
+    log(`set all pending files to ${Math.round(next * 100)}%`);
+  };
+
+  const setJobGain = (id: string, percent: number) => {
+    const clamped = Math.max(0, Math.min(200, Math.round(percent))) / 100;
+    patch(id, { gain: clamped });
+  };
+
   const removeJob = (id: string) => {
     const job = jobsRef.current.find((item) => item.id === id);
     if (job?.outUrl) {
       URL.revokeObjectURL(job.outUrl);
       outputUrlsRef.current.delete(job.outUrl);
+      if (preview?.url === job.outUrl) setPreview(null);
     }
     commit(jobsRef.current.filter((item) => item.id !== id));
   };
@@ -413,6 +474,7 @@ export default function AudioAdjusterTool() {
         if (job.outUrl) {
           URL.revokeObjectURL(job.outUrl);
           outputUrlsRef.current.delete(job.outUrl);
+          if (preview?.url === job.outUrl) setPreview(null);
         }
       } else {
         keep.push(job);
@@ -497,10 +559,11 @@ export default function AudioAdjusterTool() {
             1. Bake a level into files
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-white/50">
-            Decodes each file offline, applies the gain, and exports an MP3 with
+            Decodes each file offline, applies its gain, and exports an MP3 with
             the level permanently baked in. No{" "}
             <code>createMediaElementSource</code>, so it avoids the Safari 27
-            playback bug.
+            playback bug. Each queued file keeps its own level, so one batch can
+            mix different adjustments.
           </p>
           <p className="mt-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             On-device limit: <strong>{MAX_DECODED_MB} MB decoded PCM</strong>{" "}
@@ -511,7 +574,7 @@ export default function AudioAdjusterTool() {
 
           <div className="mt-4">
             <div className="flex items-center justify-between text-xs text-white/60">
-              <span>Gain</span>
+              <span>Default gain for new files</span>
               <span className="font-mono text-white/80">
                 {Math.round(gain * 100)}%
               </span>
@@ -543,7 +606,19 @@ export default function AudioAdjusterTool() {
                   {Math.round(value * 100)}%
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={applyGainToPending}
+                disabled={running || pendingCount === 0}
+                className={buttonClass}
+              >
+                Apply to pending
+              </button>
             </div>
+            <p className="mt-2 text-[11px] text-white/40">
+              New files inherit this value. Each queued row keeps its own slider,
+              and “Apply to pending” copies the default onto every pending file.
+            </p>
           </div>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -566,7 +641,9 @@ export default function AudioAdjusterTool() {
               disabled={running || pendingCount === 0}
               className={buttonClass}
             >
-              {running ? `Processing… ${elapsed}s` : `Process queue (${pendingCount})`}
+              {running
+                ? `Processing… ${activeSeconds}s active`
+                : `Process queue (${pendingCount})`}
             </button>
             <button
               type="button"
@@ -585,6 +662,21 @@ export default function AudioAdjusterTool() {
               Probe codecs
             </button>
           </div>
+
+          {running && backgrounded ? (
+            <p className="mt-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
+              The app is in the background, so iOS has paused processing. The
+              active timer stops too. Return to this tab and the queue resumes
+              where it left off — nothing is lost, but a suspended decode can
+              still come back short and will be reported as an error.
+            </p>
+          ) : running ? (
+            <p className="mt-3 text-[11px] text-white/40">
+              Keep this app open and unlocked until the queue finishes. The timer
+              counts foreground time only, so it reflects real work rather than
+              time spent suspended.
+            </p>
+          ) : null}
         </section>
 
         <section className="rounded-2xl border border-white/10 bg-white/5 p-5">
@@ -620,7 +712,37 @@ export default function AudioAdjusterTool() {
                         {job.outSize !== null
                           ? ` · out ${bytesToMb(job.outSize)}`
                           : ""}
+                        {job.status === "pending"
+                          ? ` · gain ${Math.round(job.gain * 100)}%`
+                          : job.outGain !== null
+                            ? ` · baked ${Math.round(job.outGain * 100)}%`
+                            : ""}
                       </p>
+                      {job.status === "pending" ? (
+                        <div className="mt-2 flex items-center gap-2">
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            step={5}
+                            value={Math.round(job.gain * 100)}
+                            disabled={running}
+                            onChange={(event) =>
+                              setJobGain(job.id, Number(event.target.value))
+                            }
+                            className="w-28 accent-cyan-400 disabled:opacity-40"
+                            aria-label={`Gain for ${job.file.name}`}
+                          />
+                          <span className="font-mono text-[11px] text-white/50">
+                            {Math.round(job.gain * 100)}%
+                          </span>
+                        </div>
+                      ) : null}
+                      {job.hasVideo ? (
+                        <p className="mt-1 text-[11px] text-amber-300">
+                          Has a video track — the MP3 export keeps audio only.
+                        </p>
+                      ) : null}
                       <p
                         className={`mt-1 text-[11px] ${
                           job.status === "error"
@@ -647,9 +769,9 @@ export default function AudioAdjusterTool() {
                       {job.outUrl ? (
                         <a
                           href={job.outUrl}
-                          download={`adjusted-${Math.round(
+                          download={`adjusted-${stem(job.file.name)}-${Math.round(
                             (job.outGain ?? 1) * 100,
-                          )}%-${job.file.name}.mp3`}
+                          )}pct.mp3`}
                           className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
                         >
                           Download
@@ -687,9 +809,11 @@ export default function AudioAdjusterTool() {
           </h2>
           <ol className="mt-2 list-decimal space-y-1.5 pl-5 text-xs leading-relaxed text-white/60">
             <li>
-              Add a normal song, keep the app in the foreground, and press{" "}
-              <strong className="text-white/80">Process queue</strong>. The
-              Screen Wake Lock should help keep it awake.
+              Add one or more files. Each row has its own gain slider (new files
+              inherit the master slider); adjust them, then press{" "}
+              <strong className="text-white/80">Process queue</strong> and keep
+              the app in the foreground. The Screen Wake Lock should help keep it
+              awake.
             </li>
             <li>
               Confirm the download preview is actually quieter/louder and that
@@ -701,8 +825,16 @@ export default function AudioAdjusterTool() {
               estimated size, not crash.
             </li>
             <li>
-              If a decode is interrupted (backgrounding), the truncation check
-              should report an error instead of exporting a shortened file.
+              Background the app mid-run. Processing pauses, the active timer
+              stops, and returning resumes the queue. If the decode came back
+              short, the truncation check reports an error instead of exporting a
+              shortened file. The run itself is still a success if the output
+              duration matches the source.
+            </li>
+            <li>
+              Files with a video track show a warning: the export is MP3, so only
+              audio is kept. Video-preserving output needs the later AAC/MP4
+              muxer.
             </li>
             <li>
               Test on iPhone Safari <em>and</em> the installed PWA. MP3 is the
