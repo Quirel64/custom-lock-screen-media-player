@@ -23,9 +23,16 @@ import {
  *
  * Safety limits learned from device testing (2026-12-10):
  * - decodeAudioData holds the whole decoded PCM buffer in memory. The test
- *   iPhone silently truncated a 5.5 h file at ~500 MB decoded (~23 min), and a
- *   full attempt crashed the tab. We estimate decoded size from metadata and
- *   skip anything above the (adjustable) decoded-MB limit before decoding.
+ *   iPhone silently truncated a 5.5 h file at ~500 MB decoded, and a full
+ *   attempt crashed the tab. A 28:00 file truncated at 24:36 — again ~497 MB.
+ *   The cliff is the decoder's peak memory, not a number we can control, so we
+ *   estimate decoded size from metadata and skip anything above the
+ *   (adjustable) decoded-MB limit before decoding.
+ * - Decoded size depends on duration and channel count, not on file size or
+ *   compressed bitrate. Our OfflineAudioContext runs at 44.1 kHz, so
+ *   decodeAudioData resamples into 44.1 kHz float32 PCM even for 48/96 kHz
+ *   sources; multichannel files keep all channels in the buffer (so 5.1 is
+ *   ~3x the memory of stereo at the same duration).
  * - A truncation check compares the decoded duration against metadata; if it
  *   is short, the decode was interrupted (backgrounded / memory) and the job is
  *   reported as an error instead of exporting a silently shortened file.
@@ -36,6 +43,9 @@ import {
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
+// Must match the OfflineAudioContext used by decodeAudioData. The decoder
+// resamples every source to this rate, so it defines the decoded PCM size.
+const DECODE_SAMPLE_RATE = 44100;
 const LIMIT_STORAGE_KEY = "audio-adjuster-max-decoded-mb";
 const AAC_KBPS = 192;
 const MP3_KBPS = 192;
@@ -59,6 +69,8 @@ interface Job {
   file: File;
   metaDuration: number | null;
   estPcmMb: number | null;
+  sampleRate: number | null;
+  channels: number | null;
   hasVideo: boolean;
   videoCodec: string | null;
   gain: number;
@@ -95,8 +107,11 @@ function secondsToClock(seconds: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-function minutesForLimit(mb: number): number {
-  return Math.floor((mb * 1024 * 1024) / (44100 * 2 * 4 * 60));
+function minutesForLimit(mb: number, channels: number | null = 2): number {
+  const ch = channels && channels > 0 ? channels : 2;
+  return Math.floor(
+    (mb * 1024 * 1024) / (DECODE_SAMPLE_RATE * ch * 4 * 60),
+  );
 }
 
 function loadDecodedLimit(): number {
@@ -112,9 +127,21 @@ function loadDecodedLimit(): number {
   return DEFAULT_MAX_DECODED_MB;
 }
 
-function estimatePcmMb(durationSeconds: number): number {
-  // Conservative: assume 44.1 kHz stereo Float32 regardless of actual counts.
-  return (durationSeconds * 44100 * 2 * 4) / (1024 * 1024);
+function estimatePcmMb(durationSeconds: number, channels: number | null): number {
+  // decodeAudioData returns float32 at the context rate (44.1 kHz here) with the
+  // source's channel count preserved. Duration and channels are the only
+  // variables; source sample rate and compressed bitrate do not matter.
+  const ch = Math.min(8, Math.max(1, Math.round(channels ?? 2)));
+  return (durationSeconds * DECODE_SAMPLE_RATE * ch * 4) / (1024 * 1024);
+}
+
+function describeSourceAudio(
+  sampleRate: number | null,
+  channels: number | null,
+): string {
+  if (sampleRate === null && channels === null) return "";
+  const khz = sampleRate === null ? "?" : `${(sampleRate / 1000).toFixed(1)} kHz`;
+  return `${khz} · ${channels ?? "?"} ch`;
 }
 
 function stem(fileName: string): string {
@@ -133,6 +160,8 @@ interface MediaInfo {
   hasVideo: boolean;
   hasAudio: boolean;
   videoCodec: string | null;
+  sampleRate: number | null;
+  channels: number | null;
 }
 
 async function probeMedia(file: File): Promise<MediaInfo> {
@@ -151,6 +180,8 @@ async function probeMedia(file: File): Promise<MediaInfo> {
       hasVideo: Boolean(videoTrack),
       hasAudio: Boolean(audioTrack),
       videoCodec: videoTrack ? await videoTrack.getCodec() : null,
+      sampleRate: audioTrack ? await audioTrack.getSampleRate() : null,
+      channels: audioTrack ? await audioTrack.getNumberOfChannels() : null,
     };
   } finally {
     input.dispose();
@@ -515,6 +546,8 @@ export default function AudioAdjusterTool() {
         file,
         metaDuration: null,
         estPcmMb: null,
+        sampleRate: null,
+        channels: null,
         hasVideo: false,
         videoCodec: null,
         gain: gainRef.current,
@@ -532,11 +565,13 @@ export default function AudioAdjusterTool() {
 
       try {
         const info = await probeMedia(file);
-        const est = estimatePcmMb(info.duration);
+        const est = estimatePcmMb(info.duration, info.channels);
         const tooBig = est > maxDecodedMb;
         patch(id, {
           metaDuration: info.duration,
           estPcmMb: est,
+          sampleRate: info.sampleRate,
+          channels: info.channels,
           hasVideo: info.hasVideo,
           videoCodec: info.videoCodec,
           status: info.hasAudio ? (tooBig ? "skipped" : "pending") : "error",
@@ -547,13 +582,17 @@ export default function AudioAdjusterTool() {
                   0,
                 )} MB decoded exceeds the ${maxDecodedMb} MB (~${minutesForLimit(
                   maxDecodedMb,
-                )} min) on-device limit.`
+                  info.channels,
+                )} min at ${info.channels ?? 2} ch) on-device limit.`
               : "Ready",
         });
         log(
-          `${file.name}: ${secondsToClock(info.duration)}, ~${est.toFixed(
-            0,
-          )} MB decoded${info.hasVideo ? ` (video: ${info.videoCodec ?? "?"})` : ""}${
+          `${file.name}: ${secondsToClock(info.duration)}, ${describeSourceAudio(
+            info.sampleRate,
+            info.channels,
+          )}, ~${est.toFixed(0)} MB decoded${
+            info.hasVideo ? ` (video: ${info.videoCodec ?? "?"})` : ""
+          }${
             !info.hasAudio
               ? " — NO AUDIO TRACK"
               : tooBig
@@ -773,7 +812,8 @@ export default function AudioAdjusterTool() {
               0,
             )} MB decoded exceeds the ${clamped} MB (~${minutesForLimit(
               clamped,
-            )} min) limit.`,
+              job.channels,
+            )} min at ${job.channels ?? 2} ch) limit.`,
           };
         }
         return job;
@@ -941,7 +981,9 @@ export default function AudioAdjusterTool() {
               minutesForLimit(maxDecodedMb)
             } min at 44.1 kHz stereo). The whole file is held in memory while
             decoding, so longer files are skipped rather than crashing or
-            truncating.
+            truncating. Decoded size is duration × channels — a 5.1 file uses
+            ~3× the memory of stereo at the same length, and a 96 kHz source
+            still decodes at 44.1 kHz because that is the context rate.
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
             <label htmlFor="decoded-limit">Decoded limit (MB)</label>
@@ -1113,6 +1155,12 @@ export default function AudioAdjusterTool() {
                         {job.metaDuration !== null
                           ? secondsToClock(job.metaDuration)
                           : "duration ?"}
+                        {job.sampleRate !== null || job.channels !== null
+                          ? ` · ${describeSourceAudio(
+                              job.sampleRate,
+                              job.channels,
+                            )}`
+                          : ""}
                         {job.estPcmMb !== null
                           ? ` · ~${job.estPcmMb.toFixed(0)} MB decoded`
                           : ""}
@@ -1252,7 +1300,8 @@ export default function AudioAdjusterTool() {
               seeking it is clean — there is no Web Audio tap.
             </li>
             <li>
-              Try a file above ~{minutesForLimit(maxDecodedMb)} min: it should be{" "}
+              Try a file above ~{minutesForLimit(maxDecodedMb)} min (44.1 kHz
+              stereo): it should be{" "}
               <strong className="text-amber-300">skipped</strong> with the
               estimated size, not crash. The decoded limit is adjustable above
               for calibration — raise it in small steps, then re-add the file.
