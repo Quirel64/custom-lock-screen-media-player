@@ -2,15 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { Mp3Encoder } from "@breezystack/lamejs";
 import {
   ALL_FORMATS,
-  AudioBufferSource,
+  AudioSample,
+  AudioSampleSink,
+  AudioSampleSource,
   BlobSource,
   BufferTarget,
+  EncodedPacket,
   EncodedPacketSink,
   EncodedVideoPacketSource,
   Input,
   Mp4OutputFormat,
   Output,
   Quality,
+  type InputAudioTrack,
   type InputVideoTrack,
   type VideoCodec,
 } from "mediabunny";
@@ -40,6 +44,13 @@ import {
  * AAC output uses WebCodecs + Mediabunny. When keeping video, the original
  * encoded video packets are copied into the MP4 unchanged (no video re-encode),
  * while the audio track is decoded, gained, and re-encoded to AAC-LC.
+ *
+ * Segmented processing (2026-12-13): the AAC path no longer uses decodeAudioData.
+ * It streams the compressed input through AudioSampleSink, applies gain to each
+ * small decoded block, and feeds it to AudioSampleSource, so only a few decoded
+ * blocks are alive at once. Long inputs are written as ~60-minute MP4 parts,
+ * split at video keyframes when video is copied. This removes the ~17-minute
+ * decoded-PCM ceiling; the remaining limit is the output blob size.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -50,6 +61,13 @@ const LIMIT_STORAGE_KEY = "audio-adjuster-max-decoded-mb";
 const AAC_KBPS = 192;
 const MP3_KBPS = 192;
 const MAX_LOGS = 400;
+// Output parts are a memory guard for the compressed result, not the decoder.
+// Audio is streamed in small blocks, so decoding memory stays flat regardless
+// of part length. 60 minutes at 192 kbps is ~86 MB per part; video parts are
+// also capped by bytes because BufferTarget holds the whole part in memory.
+const TARGET_PART_SECONDS = 60 * 60;
+const MIN_PART_SECONDS = 30;
+const TARGET_PART_BYTES = 128 * 1024 * 1024;
 
 type OutputFormat = "aac" | "mp3";
 
@@ -64,6 +82,16 @@ type JobStatus =
   | "error"
   | "skipped";
 
+interface OutputPart {
+  url: string;
+  size: number;
+  duration: number;
+  extension: string;
+  keptVideo: boolean;
+  index: number;
+  count: number;
+}
+
 interface Job {
   id: string;
   file: File;
@@ -77,12 +105,8 @@ interface Job {
   status: JobStatus;
   message: string;
   progress: number;
-  outUrl: string | null;
-  outSize: number | null;
-  outDuration: number | null;
+  outParts: OutputPart[];
   outGain: number | null;
-  outExtension: string | null;
-  outKeptVideo: boolean;
 }
 
 interface Preview {
@@ -94,6 +118,13 @@ interface Preview {
 
 function bytesToMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function outputSummary(parts: OutputPart[]): string | null {
+  if (parts.length === 0) return null;
+  const total = parts.reduce((sum, part) => sum + part.size, 0);
+  if (parts.length === 1) return bytesToMb(total);
+  return `${parts.length} parts, ${bytesToMb(total)}`;
 }
 
 function secondsToClock(seconds: number): string {
@@ -175,13 +206,27 @@ async function probeMedia(file: File): Promise<MediaInfo> {
     const duration = metadataDuration ?? (await input.computeDuration());
     const videoTrack = await input.getPrimaryVideoTrack();
     const audioTrack = await input.getPrimaryAudioTrack();
+    let sampleRate: number | null = null;
+    let channels: number | null = null;
+    if (audioTrack) {
+      try {
+        sampleRate = await audioTrack.getSampleRate();
+      } catch {
+        /* container may omit the rate */
+      }
+      try {
+        channels = await audioTrack.getNumberOfChannels();
+      } catch {
+        /* container may omit the channel count */
+      }
+    }
     return {
       duration,
       hasVideo: Boolean(videoTrack),
       hasAudio: Boolean(audioTrack),
       videoCodec: videoTrack ? await videoTrack.getCodec() : null,
-      sampleRate: audioTrack ? await audioTrack.getSampleRate() : null,
-      channels: audioTrack ? await audioTrack.getNumberOfChannels() : null,
+      sampleRate,
+      channels,
     };
   } finally {
     input.dispose();
@@ -245,71 +290,177 @@ async function encodeMp3(
 
 type WakeLock = { release: () => Promise<void> };
 
-interface AacResult {
+interface PlannedPart {
+  start: number;
+  end: number;
+}
+
+interface AacPartResult {
   blob: Blob;
-  extension: string;
-  keptVideo: boolean;
-  note: string;
+  duration: number;
 }
 
 /**
- * Mux AAC-LC audio (and, optionally, the original encoded video packets) into
- * an MP4/M4A file. Video is copied, never re-encoded, so keeping it is fast and
- * lossless; only the audio is decoded, gained, and encoded again.
+ * Split the input into output parts. Audio-only files use fixed boundaries;
+ * video files use keyframes so every copied video packet can be decoded from
+ * the start of its part. Parts bound the compressed output blob, not the
+ * decoder: audio streaming keeps decoded memory flat inside every part.
  */
-async function encodeAacMp4(
-  file: File,
-  buffer: AudioBuffer,
-  keepVideo: boolean,
-  onProgress: (fraction: number) => void,
-  log: (message: string) => void,
-): Promise<AacResult> {
-  if (typeof AudioEncoder === "undefined") {
-    throw new Error("AudioEncoder is unavailable");
-  }
+async function planParts(
+  duration: number,
+  videoTrack: InputVideoTrack | null,
+): Promise<PlannedPart[]> {
+  if (!(duration > 0)) return [{ start: 0, end: 0 }];
 
-  const channels = Math.min(2, buffer.numberOfChannels);
-  const sampleRate = buffer.sampleRate > 48000 ? 48000 : buffer.sampleRate;
-  const bitrate = channels === 1 ? 96_000 : AAC_KBPS * 1000;
-  const support = await AudioEncoder.isConfigSupported({
-    codec: "mp4a.40.2",
-    sampleRate,
-    numberOfChannels: channels,
-    bitrate,
-  });
-  if (!support.supported) {
-    throw new Error("AAC-LC encoding is not supported here");
-  }
-
-  let input: Input | null = null;
-  let videoTrack: InputVideoTrack | null = null;
-  let videoCodec: VideoCodec | null = null;
-  let decoderConfig: VideoDecoderConfig | null = null;
-  let rotation: 0 | 90 | 180 | 270 = 0;
-
-  if (keepVideo) {
-    input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-    videoTrack = await input.getPrimaryVideoTrack();
-    if (videoTrack) {
-      const codec = await videoTrack.getCodec();
-      decoderConfig = await videoTrack.getDecoderConfig();
-      rotation = await videoTrack.getRotation();
-      if (codec && decoderConfig && isKeepableVideoCodec(codec)) {
-        videoCodec = codec as VideoCodec;
-      } else {
-        log(
-          `video codec ${
-            codec ?? "unknown"
-          } can't be copied into MP4 — exporting audio only`,
+  const boundaries = [0];
+  if (videoTrack) {
+    // Parts are bounded by both time and compressed bytes. A high-bitrate
+    // video would otherwise produce a multi-gigabyte single part, which the
+    // in-memory mux target cannot hold on a phone.
+    let maxPartSeconds = TARGET_PART_SECONDS;
+    try {
+      const videoBitrate = await videoTrack.getAverageBitrate();
+      if (videoBitrate && videoBitrate > 0) {
+        const bytesPerSecond =
+          videoBitrate / 8 + (AAC_KBPS * 1000) / 8;
+        maxPartSeconds = Math.min(
+          TARGET_PART_SECONDS,
+          Math.max(MIN_PART_SECONDS, TARGET_PART_BYTES / bytesPerSecond),
         );
       }
+    } catch {
+      /* no bitrate metadata — fall back to the duration cap */
+    }
+
+    const sink = new EncodedPacketSink(videoTrack);
+    let cursor = 0;
+    while (cursor + maxPartSeconds < duration - 1) {
+      const target = cursor + maxPartSeconds;
+      const keyPacket = await sink.getKeyPacket(target, { metadataOnly: true });
+      let candidate: number | null = null;
+      if (keyPacket && keyPacket.timestamp > cursor + MIN_PART_SECONDS) {
+        candidate = keyPacket.timestamp;
+      } else if (keyPacket) {
+        const next = await sink.getNextKeyPacket(keyPacket, {
+          metadataOnly: true,
+        });
+        if (next && next.timestamp > cursor + MIN_PART_SECONDS) {
+          candidate = next.timestamp;
+        }
+      }
+      if (candidate === null || candidate >= duration - 0.5) break;
+      boundaries.push(candidate);
+      cursor = candidate;
+    }
+  } else {
+    // No video to keep: arbitrary audio boundaries are fine.
+    for (
+      let boundary = TARGET_PART_SECONDS;
+      boundary < duration - 0.5;
+      boundary += TARGET_PART_SECONDS
+    ) {
+      boundaries.push(boundary);
     }
   }
+
+  boundaries.push(duration);
+  return boundaries.slice(0, -1).map((start, index) => ({
+    start,
+    end: boundaries[index + 1],
+  }));
+}
+
+/**
+ * Scale a decoded block by `gain` and move it onto the part's local timeline.
+ * AudioSampleSource calls this after remixing/resampling, so the block already
+ * has the final channel count and sample rate. Clamping keeps boosted peaks
+ * from overflowing the AAC encoder.
+ */
+function gainAndShiftSample(
+  sample: AudioSample,
+  gain: number,
+  shift: number,
+): AudioSample {
+  const timestamp = sample.timestamp - shift;
+  if (gain === 1) {
+    sample.setTimestamp(timestamp);
+    return sample;
+  }
+
+  const data = new Float32Array(sample.numberOfFrames * sample.numberOfChannels);
+  sample.copyTo(data, { planeIndex: 0, format: "f32" });
+  for (let i = 0; i < data.length; i += 1) {
+    const scaled = data[i] * gain;
+    data[i] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
+  }
+  const adjusted = new AudioSample({
+    data,
+    format: "f32",
+    numberOfChannels: sample.numberOfChannels,
+    sampleRate: sample.sampleRate,
+    timestamp,
+  });
+  sample.close();
+  return adjusted;
+}
+
+/**
+ * Decode, gain, and AAC-encode one part. Video packets are copied verbatim
+ * (except for the part-relative timestamp shift), so there is no video
+ * generation loss.
+ */
+async function encodeAacPart(params: {
+  audioTrack: InputAudioTrack;
+  videoTrack: InputVideoTrack | null;
+  videoCodec: VideoCodec | null;
+  decoderConfig: VideoDecoderConfig | null;
+  rotation: 0 | 90 | 180 | 270;
+  part: PlannedPart;
+  totalDuration: number;
+  gain: number;
+  channels: number;
+  sampleRate: number;
+  sourceChannels: number;
+  sourceRate: number;
+  bitrate: number;
+  onProgress: (fraction: number) => void;
+}): Promise<AacPartResult> {
+  const {
+    audioTrack,
+    videoTrack,
+    videoCodec,
+    decoderConfig,
+    rotation,
+    part,
+    totalDuration,
+    gain,
+    channels,
+    sampleRate,
+    sourceChannels,
+    sourceRate,
+    bitrate,
+    onProgress,
+  } = params;
 
   const output = new Output({
     format: new Mp4OutputFormat(),
     target: new BufferTarget(),
   });
+
+  const audioSource = new AudioSampleSource({
+    codec: "aac",
+    quality: new Quality({ bitrate }),
+    transform: {
+      // Only ask for a remix/resample when the source actually differs; an
+      // unnecessary pass through the resampler adds a few seconds of latency.
+      ...(channels !== sourceChannels ? { numberOfChannels: channels } : {}),
+      ...(sampleRate !== sourceRate ? { sampleRate } : {}),
+      process: (sample) =>
+        gainAndShiftSample(sample, gain, part.start),
+    },
+  });
+  output.addAudioTrack(audioSource);
+
   const videoSource = videoCodec
     ? new EncodedVideoPacketSource(videoCodec)
     : null;
@@ -317,68 +468,68 @@ async function encodeAacMp4(
     output.addVideoTrack(videoSource, { rotation });
   }
 
-  let encodedSeconds = 0;
-  let lastPct = -1;
-  let audioStart = 0;
-  if (videoSource && input) {
-    const audioTrack = await input.getPrimaryAudioTrack();
-    if (audioTrack) {
-      // decodeAudioData starts the buffer at the audio track's content zero;
-      // shifting it to the track's first presentation timestamp preserves the
-      // original A/V offset when video packets are copied unchanged.
-      audioStart = Math.max(0, await audioTrack.getFirstTimestamp());
-    }
-  }
-  const audioSource = new AudioBufferSource(
-    {
-      codec: "aac",
-      quality: new Quality({ bitrate }),
-      transform: { numberOfChannels: channels, sampleRate },
-      onEncodedPacket: (packet) => {
-        encodedSeconds += packet.duration;
-        const pct = Math.min(
-          50,
-          Math.floor((encodedSeconds / buffer.duration) * 50),
-        );
-        if (pct !== lastPct) {
-          lastPct = pct;
-          onProgress(pct / 100);
-        }
-      },
-    },
-    { startTimestamp: audioStart },
-  );
-  output.addAudioTrack(audioSource);
-
   try {
     await output.start();
-    await audioSource.add(buffer);
+
+    const partDuration = Math.max(0.001, part.end - part.start);
+    let lastAudioEnd = part.start;
+    let lastPct = -1;
+    const audioSink = new AudioSampleSink(audioTrack);
+    for await (const sample of audioSink.samples(part.start, part.end)) {
+      lastAudioEnd = Math.max(
+        lastAudioEnd,
+        sample.timestamp + sample.duration,
+      );
+      await audioSource.add(sample);
+      sample.close();
+
+      const pct = Math.min(
+        95,
+        Math.floor(((lastAudioEnd - part.start) / partDuration) * 95),
+      );
+      if (pct !== lastPct) {
+        lastPct = pct;
+        onProgress(pct / 100);
+      }
+    }
     audioSource.close();
 
-    if (videoSource && videoTrack && decoderConfig) {
+    if (videoSource && videoTrack) {
       const sink = new EncodedPacketSink(videoTrack);
-      const videoDuration = await videoTrack.computeDuration();
-      let first = true;
-      let reached = 0;
-      for await (const packet of sink.packets()) {
-        await videoSource.add(
-          packet,
-          first ? { decoderConfig } : undefined,
-        );
-        first = false;
-        reached = Math.max(
-          reached,
-          Math.min(videoDuration, packet.timestamp + packet.duration),
-        );
-        const pct = Math.min(
-          100,
-          50 +
-            Math.floor((reached / Math.max(videoDuration, 0.001)) * 50),
-        );
-        if (pct !== lastPct) {
-          lastPct = pct;
-          onProgress(pct / 100);
+      const startPacket =
+        part.start <= 0.001
+          ? await sink.getFirstKeyPacket({ verifyKeyPackets: true })
+          : await sink.getKeyPacket(part.start, { verifyKeyPackets: true });
+      if (!startPacket) {
+        throw new Error("no video keyframe at part start");
+      }
+
+      let endPacket: EncodedPacket | undefined;
+      if (part.end < totalDuration - 0.5) {
+        const key = await sink.getKeyPacket(part.end, {
+          verifyKeyPackets: true,
+        });
+        if (key && key.sequenceNumber > startPacket.sequenceNumber) {
+          endPacket = key;
         }
+      }
+
+      let firstVideoPacket = true;
+      for await (const packet of sink.packets(startPacket, endPacket)) {
+        const shifted = new EncodedPacket(
+          packet.data,
+          packet.type,
+          packet.timestamp - part.start,
+          packet.duration,
+          packet.sequenceNumber,
+          packet.byteLength,
+          packet.sideData,
+        );
+        await videoSource.add(
+          shifted,
+          firstVideoPacket && decoderConfig ? { decoderConfig } : undefined,
+        );
+        firstVideoPacket = false;
       }
       videoSource.close();
     }
@@ -386,16 +537,12 @@ async function encodeAacMp4(
     await output.finalize();
     const bytes = output.target.buffer;
     if (!bytes) throw new Error("muxer produced no output");
-    const keptVideo = Boolean(videoSource);
+    onProgress(1);
     return {
       blob: new Blob([bytes], {
-        type: keptVideo ? "video/mp4" : "audio/mp4",
+        type: videoSource ? "video/mp4" : "audio/mp4",
       }),
-      extension: keptVideo ? "mp4" : "m4a",
-      keptVideo,
-      note: keptVideo
-        ? "AAC audio + original video"
-        : "AAC audio only",
+      duration: Math.max(0.001, lastAudioEnd - part.start),
     };
   } catch (error) {
     try {
@@ -404,8 +551,6 @@ async function encodeAacMp4(
       /* already torn down */
     }
     throw error;
-  } finally {
-    input?.dispose();
   }
 }
 
@@ -554,19 +699,19 @@ export default function AudioAdjusterTool() {
         status: "pending",
         message: "Reading metadata…",
         progress: 0,
-        outUrl: null,
-        outSize: null,
-        outDuration: null,
+        outParts: [],
         outGain: null,
-        outExtension: null,
-        outKeptVideo: false,
       };
       commit([...jobsRef.current, job]);
 
       try {
         const info = await probeMedia(file);
         const est = estimatePcmMb(info.duration, info.channels);
-        const tooBig = est > maxDecodedMb;
+        // The AAC path streams audio in small blocks, so whole-file decoded
+        // size is no longer a reason to skip. MP3 and the whole-file fallback
+        // still decode everything at once and keep the guard.
+        const wholeFileDecode = formatRef.current === "mp3";
+        const tooBig = wholeFileDecode && est > maxDecodedMb;
         patch(id, {
           metaDuration: info.duration,
           estPcmMb: est,
@@ -583,7 +728,7 @@ export default function AudioAdjusterTool() {
                 )} MB decoded exceeds the ${maxDecodedMb} MB (~${minutesForLimit(
                   maxDecodedMb,
                   info.channels,
-                )} min at ${info.channels ?? 2} ch) on-device limit.`
+                )} min at ${info.channels ?? 2} ch) whole-file decode limit.`
               : "Ready",
         });
         log(
@@ -610,9 +755,22 @@ export default function AudioAdjusterTool() {
     }
   };
 
-  const processJob = async (job: Job) => {
-    const appliedGain = job.gain;
+  const processJobWholeFile = async (
+    job: Job,
+    appliedGain: number,
+    fallbackNote?: string,
+  ) => {
     const decodeStarted = performance.now();
+
+    if (job.estPcmMb !== null && job.estPcmMb > maxDecodedMb) {
+      const message = `Skipped — whole-file decode needs ~${job.estPcmMb.toFixed(
+        0,
+      )} MB, above the ${maxDecodedMb} MB limit.`;
+      patch(job.id, { status: "skipped", message });
+      log(`${job.file.name}: ${message}`);
+      return;
+    }
+
     patch(job.id, {
       status: "decoding",
       message: "Decoding… (whole file is held in memory)",
@@ -655,81 +813,49 @@ export default function AudioAdjusterTool() {
       )}s in ${decodeMs}ms`,
     );
 
-    // Apply the gain once, before either encoder. Clamping to [-1, 1] keeps
-    // boosted peaks from overflowing the encoders.
+    // Apply the gain once, before the encoder. Clamping to [-1, 1] keeps
+    // boosted peaks from overflowing the encoder.
     applyGainInPlace(buffer, appliedGain);
-
-    const outputFormat = formatRef.current;
-    const wantsVideo = keepVideoRef.current && job.hasVideo;
-    const keepableVideo = wantsVideo && isKeepableVideoCodec(job.videoCodec);
 
     patch(job.id, {
       status: "encoding",
-      message:
-        outputFormat === "aac"
-          ? `Encoding AAC-LC (${AAC_KBPS} kbps)${
-              keepableVideo ? " + copying video" : ""
-            }…`
-          : `Encoding MP3 (${MP3_KBPS} kbps)…`,
+      message: `Encoding MP3 (${MP3_KBPS} kbps)…`,
       progress: 0,
     });
     const encodeStarted = performance.now();
     try {
       const onProgress = (fraction: number) =>
         patch(job.id, { progress: fraction });
-      let blob: Blob;
-      let extension = "mp3";
-      let keptVideo = false;
-      let note = "MP3 audio only";
-
-      if (outputFormat === "aac") {
-        try {
-          const result = await encodeAacMp4(
-            job.file,
-            buffer,
-            wantsVideo,
-            onProgress,
-            log,
-          );
-          blob = result.blob;
-          extension = result.extension;
-          keptVideo = result.keptVideo;
-          note = result.note;
-        } catch (error) {
-          log(
-            `${job.file.name}: AAC export failed (${String(
-              error,
-            )}) — falling back to MP3`,
-          );
-          blob = await encodeMp3(buffer, onProgress);
-          note = "MP3 fallback";
-        }
-      } else {
-        blob = await encodeMp3(buffer, onProgress);
-      }
-
+      const blob = await encodeMp3(buffer, onProgress);
       const encodeMs = Math.round(performance.now() - encodeStarted);
       const url = URL.createObjectURL(blob);
       outputUrlsRef.current.add(url);
+      const note = fallbackNote ?? "MP3 audio only";
       patch(job.id, {
         status: "done",
         message: `Done — ${bytesToMb(blob.size)} in ${encodeMs}ms (${note})`,
         progress: 1,
-        outUrl: url,
-        outSize: blob.size,
-        outDuration: buffer.duration,
+        outParts: [
+          {
+            url,
+            size: blob.size,
+            duration: buffer.duration,
+            extension: "mp3",
+            keptVideo: false,
+            index: 0,
+            count: 1,
+          },
+        ],
         outGain: appliedGain,
-        outExtension: extension,
-        outKeptVideo: keptVideo,
       });
       setPreview({
         url,
         name: job.file.name,
         gain: appliedGain,
-        keptVideo,
+        keptVideo: false,
       });
       log(
-        `${job.file.name}: .${extension} ready in ${encodeMs}ms — ${bytesToMb(
+        `${job.file.name}: .mp3 ready in ${encodeMs}ms — ${bytesToMb(
           blob.size,
         )} (gain ${Math.round(appliedGain * 100)}%, ${note})`,
       );
@@ -739,6 +865,261 @@ export default function AudioAdjusterTool() {
         message: `Encode failed — ${String(error)}`,
       });
       log(`${job.file.name}: encode FAILED — ${String(error)}`);
+    }
+  };
+
+  const processJob = async (job: Job) => {
+    const appliedGain = job.gain;
+    if (formatRef.current === "mp3") {
+      await processJobWholeFile(job, appliedGain);
+      return;
+    }
+
+    const wantsVideo = keepVideoRef.current && job.hasVideo;
+    const keepableVideo = wantsVideo && isKeepableVideoCodec(job.videoCodec);
+
+    if (typeof AudioEncoder === "undefined") {
+      log(`${job.file.name}: AudioEncoder unavailable — using MP3`);
+      await processJobWholeFile(job, appliedGain, "MP3 fallback");
+      return;
+    }
+
+    patch(job.id, {
+      status: "decoding",
+      message: "Opening media…",
+      progress: 0,
+    });
+    const started = performance.now();
+    const input = new Input({
+      formats: ALL_FORMATS,
+      source: new BlobSource(job.file),
+    });
+    const createdUrls: string[] = [];
+
+    try {
+      if (!(await input.canRead())) {
+        throw new Error("unsupported container");
+      }
+      const audioTrack = await input.getPrimaryAudioTrack();
+      if (!audioTrack) throw new Error("no audio track");
+
+      // Read the real track properties rather than trusting the add-time
+      // probe: a container can omit them, and the encoder transform must know
+      // the true source channel count to remix correctly.
+      let sourceChannels = job.channels ?? 2;
+      let sourceRate = job.sampleRate ?? 44100;
+      try {
+        sourceChannels = await audioTrack.getNumberOfChannels();
+      } catch {
+        /* keep the probe value */
+      }
+      try {
+        sourceRate = await audioTrack.getSampleRate();
+      } catch {
+        /* keep the probe value */
+      }
+      const channels = Math.min(2, Math.max(1, sourceChannels));
+      const sampleRate = Math.min(48000, Math.max(8000, sourceRate));
+      const bitrate = channels === 1 ? 96_000 : AAC_KBPS * 1000;
+
+      try {
+        const support = await AudioEncoder.isConfigSupported({
+          codec: "mp4a.40.2",
+          sampleRate,
+          numberOfChannels: channels,
+          bitrate,
+        });
+        if (!support.supported) {
+          throw new Error("AAC-LC encoding is not supported here");
+        }
+      } catch (error) {
+        log(
+          `${job.file.name}: AAC unavailable (${String(
+            error,
+          )}) — using MP3 fallback`,
+        );
+        await processJobWholeFile(job, appliedGain, "MP3 fallback");
+        return;
+      }
+
+      const videoTrack = keepableVideo
+        ? await input.getPrimaryVideoTrack()
+        : null;
+      let videoCodec: VideoCodec | null = null;
+      let decoderConfig: VideoDecoderConfig | null = null;
+      let rotation: 0 | 90 | 180 | 270 = 0;
+      if (videoTrack) {
+        const codec = await videoTrack.getCodec();
+        decoderConfig = await videoTrack.getDecoderConfig();
+        rotation = await videoTrack.getRotation();
+        if (codec && decoderConfig) {
+          videoCodec = codec as VideoCodec;
+        } else {
+          log(
+            `${job.file.name}: video codec ${
+              codec ?? "unknown"
+            } can't be copied — exporting audio only`,
+          );
+        }
+      }
+
+      const containerDuration =
+        job.metaDuration ?? (await input.computeDuration());
+      let audioDuration = 0;
+      try {
+        audioDuration = await audioTrack.computeDuration();
+      } catch {
+        /* fall back to the container duration */
+      }
+      const duration = Math.max(containerDuration, audioDuration);
+      if (!(duration > 0)) throw new Error("no media duration");
+      const parts = await planParts(
+        duration,
+        videoCodec ? videoTrack : null,
+      );
+      log(
+        `${job.file.name}: streaming ${parts.length} part${
+          parts.length === 1 ? "" : "s"
+        }${videoCodec ? " (video split at keyframes)" : ""}`,
+      );
+
+      patch(job.id, {
+        status: "encoding",
+        message:
+          parts.length === 1
+            ? `Encoding AAC-LC (${bitrate / 1000} kbps)${
+                videoCodec ? " + copying video" : ""
+              }…`
+            : `Encoding AAC-LC (${bitrate / 1000} kbps) in ${
+                parts.length
+              } parts…`,
+        progress: 0,
+      });
+
+      const results: OutputPart[] = [];
+      let lastProgressAt = 0;
+      let lastAudioEnd = 0;
+
+      for (let index = 0; index < parts.length; index += 1) {
+        const part = parts[index];
+        patch(job.id, {
+          message: `${
+            videoCodec ? "AAC + video copy" : "AAC"
+          } — part ${index + 1}/${parts.length} (${secondsToClock(
+            part.start,
+          )}–${secondsToClock(part.end)})…`,
+        });
+
+        const result = await encodeAacPart({
+          audioTrack,
+          videoTrack: videoCodec ? videoTrack : null,
+          videoCodec,
+          decoderConfig,
+          rotation,
+          part,
+          totalDuration: duration,
+          gain: appliedGain,
+          channels,
+          sampleRate,
+          sourceChannels,
+          sourceRate,
+          bitrate,
+          onProgress: (fraction) => {
+            const now = performance.now();
+            if (
+              now - lastProgressAt > 250 ||
+              fraction >= 1
+            ) {
+              lastProgressAt = now;
+              patch(job.id, {
+                progress: Math.min(
+                  0.999,
+                  (index + fraction) / parts.length,
+                ),
+              });
+            }
+          },
+        });
+
+        lastAudioEnd = part.start + result.duration;
+        const url = URL.createObjectURL(result.blob);
+        createdUrls.push(url);
+        outputUrlsRef.current.add(url);
+        results.push({
+          url,
+          size: result.blob.size,
+          duration: result.duration,
+          extension: videoCodec ? "mp4" : "m4a",
+          keptVideo: Boolean(videoCodec),
+          index,
+          count: parts.length,
+        });
+        log(
+          `${job.file.name}: part ${index + 1}/${parts.length} — ${bytesToMb(
+            result.blob.size,
+          )}`,
+        );
+      }
+
+      const expectedEnd = audioDuration > 0 ? audioDuration : duration;
+      if (expectedEnd > lastAudioEnd + 2) {
+        throw new Error(
+          `Decode truncated — last audio at ${secondsToClock(
+            lastAudioEnd,
+          )} of ${secondsToClock(expectedEnd)}`,
+        );
+      }
+
+      const encodeMs = Math.round(performance.now() - started);
+      const totalBytes = results.reduce((sum, part) => sum + part.size, 0);
+      const note = videoCodec
+        ? "AAC audio + original video"
+        : "AAC audio only";
+      patch(job.id, {
+        status: "done",
+        message: `Done — ${
+          results.length === 1
+            ? bytesToMb(totalBytes)
+            : `${results.length} parts, ${bytesToMb(totalBytes)}`
+        } in ${encodeMs}ms (${note})`,
+        progress: 1,
+        outParts: results,
+        outGain: appliedGain,
+      });
+      const first = results[0];
+      if (first) {
+        setPreview({
+          url: first.url,
+          name: job.file.name,
+          gain: appliedGain,
+          keptVideo: first.keptVideo,
+        });
+      }
+      log(
+        `${job.file.name}: AAC ready in ${encodeMs}ms — ${bytesToMb(
+          totalBytes,
+        )} (gain ${Math.round(appliedGain * 100)}%, ${note})`,
+      );
+    } catch (error) {
+      createdUrls.forEach((url) => {
+        URL.revokeObjectURL(url);
+        outputUrlsRef.current.delete(url);
+      });
+      const failure = String(error);
+      if (/truncated/i.test(failure)) {
+        patch(job.id, {
+          status: "error",
+          message: `${failure}. The input may be damaged, or the tab was suspended.`,
+        });
+        log(`${job.file.name}: ${failure}`);
+        return;
+      }
+      log(
+        `${job.file.name}: AAC export failed (${failure}) — trying MP3 fallback`,
+      );
+      await processJobWholeFile(job, appliedGain, "MP3 fallback");
+    } finally {
+      input.dispose();
     }
   };
 
@@ -784,6 +1165,40 @@ export default function AudioAdjusterTool() {
     patch(id, { gain: clamped });
   };
 
+  const releaseJobUrls = (job: Job) => {
+    for (const part of job.outParts) {
+      URL.revokeObjectURL(part.url);
+      outputUrlsRef.current.delete(part.url);
+      if (preview?.url === part.url) setPreview(null);
+    }
+  };
+
+  const refreshSizeGate = (limitMb: number, fmt: OutputFormat) => {
+    commit(
+      jobsRef.current.map((job) => {
+        if (job.estPcmMb === null) return job;
+        // Only the whole-file paths (MP3 and its fallback) need this guard.
+        const tooBig = fmt === "mp3" && job.estPcmMb > limitMb;
+        if (job.status === "skipped" && !tooBig) {
+          return { ...job, status: "pending", message: "Ready" };
+        }
+        if (job.status === "pending" && tooBig) {
+          return {
+            ...job,
+            status: "skipped",
+            message: `Skipped — ~${job.estPcmMb.toFixed(
+              0,
+            )} MB decoded exceeds the ${limitMb} MB (~${minutesForLimit(
+              limitMb,
+              job.channels,
+            )} min at ${job.channels ?? 2} ch) whole-file decode limit.`,
+          };
+        }
+        return job;
+      }),
+    );
+  };
+
   const applyDecodedLimit = (mb: number) => {
     if (!Number.isFinite(mb)) {
       log("decoded limit must be a number in MB");
@@ -797,30 +1212,9 @@ export default function AudioAdjusterTool() {
     } catch {
       /* storage may be blocked */
     }
-    commit(
-      jobsRef.current.map((job) => {
-        if (job.estPcmMb === null) return job;
-        const tooBig = job.estPcmMb > clamped;
-        if (job.status === "skipped" && !tooBig) {
-          return { ...job, status: "pending", message: "Ready" };
-        }
-        if (job.status === "pending" && tooBig) {
-          return {
-            ...job,
-            status: "skipped",
-            message: `Skipped — ~${job.estPcmMb.toFixed(
-              0,
-            )} MB decoded exceeds the ${clamped} MB (~${minutesForLimit(
-              clamped,
-              job.channels,
-            )} min at ${job.channels ?? 2} ch) limit.`,
-          };
-        }
-        return job;
-      }),
-    );
+    refreshSizeGate(clamped, formatRef.current);
     log(
-      `decoded limit set to ${clamped} MB (~${minutesForLimit(
+      `whole-file decode limit set to ${clamped} MB (~${minutesForLimit(
         clamped,
       )} min at 44.1 kHz stereo)`,
     );
@@ -828,11 +1222,7 @@ export default function AudioAdjusterTool() {
 
   const removeJob = (id: string) => {
     const job = jobsRef.current.find((item) => item.id === id);
-    if (job?.outUrl) {
-      URL.revokeObjectURL(job.outUrl);
-      outputUrlsRef.current.delete(job.outUrl);
-      if (preview?.url === job.outUrl) setPreview(null);
-    }
+    if (job) releaseJobUrls(job);
     commit(jobsRef.current.filter((item) => item.id !== id));
   };
 
@@ -840,11 +1230,7 @@ export default function AudioAdjusterTool() {
     const keep: Job[] = [];
     for (const job of jobsRef.current) {
       if (job.status === "done" || job.status === "error" || job.status === "skipped") {
-        if (job.outUrl) {
-          URL.revokeObjectURL(job.outUrl);
-          outputUrlsRef.current.delete(job.outUrl);
-          if (preview?.url === job.outUrl) setPreview(null);
-        }
+        releaseJobUrls(job);
       } else {
         keep.push(job);
       }
@@ -948,6 +1334,7 @@ export default function AudioAdjusterTool() {
                   const next = event.target.value as OutputFormat;
                   formatRef.current = next;
                   setFormat(next);
+                  refreshSizeGate(maxDecodedMb, next);
                 }}
                 className="rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 text-xs text-white/80 disabled:opacity-40"
               >
@@ -977,13 +1364,16 @@ export default function AudioAdjusterTool() {
           </div>
 
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
-            On-device limit: <strong>{maxDecodedMb} MB decoded PCM</strong> (~{
-              minutesForLimit(maxDecodedMb)
-            } min at 44.1 kHz stereo). The whole file is held in memory while
-            decoding, so longer files are skipped rather than crashing or
-            truncating. Decoded size is duration × channels — a 5.1 file uses
-            ~3× the memory of stereo at the same length, and a 96 kHz source
-            still decodes at 44.1 kHz because that is the context rate.
+            AAC streams the input in small blocks, so decoded memory stays flat
+            and long files are written as parts (up to ~60 minutes each, or
+            smaller when a high-bitrate video would make one part too large)
+            instead of being skipped. The limit below applies only to whole-file
+            decoding — MP3 and the automatic fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
+            (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
+            size is duration × channels; a 5.1 file uses ~3× the memory of stereo
+            at the same length. That whole-file limit exists because a 28:00
+            stereo file needs ~565 MB of PCM, which is already past what the
+            iPhone decoder can hold.
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
             <label htmlFor="decoded-limit">Decoded limit (MB)</label>
@@ -1016,9 +1406,9 @@ export default function AudioAdjusterTool() {
             </button>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-white/35">
-            Calibration: raise in steps (400, 450, 500…) and re-add a big file.
-            If the tab crashes or the decode truncates, step back down. The
-            value is stored only on this device.
+            Calibration applies to MP3/fallback only. The 500 MB figures people
+            hit on iPhone are the decoder's peak, not a safe target; 350–400 MB
+            leaves headroom. The value is stored only on this device.
           </p>
 
           <div className="mt-4">
@@ -1164,8 +1554,8 @@ export default function AudioAdjusterTool() {
                         {job.estPcmMb !== null
                           ? ` · ~${job.estPcmMb.toFixed(0)} MB decoded`
                           : ""}
-                        {job.outSize !== null
-                          ? ` · out ${bytesToMb(job.outSize)}`
+                        {job.outParts.length > 0
+                          ? ` · out ${outputSummary(job.outParts)}`
                           : ""}
                         {job.status === "pending"
                           ? ` · gain ${Math.round(job.gain * 100)}%`
@@ -1237,17 +1627,43 @@ export default function AudioAdjusterTool() {
                       ) : null}
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1">
-                      {job.outUrl ? (
-                        <a
-                          href={job.outUrl}
-                          download={`adjusted-${stem(job.file.name)}-${Math.round(
-                            (job.outGain ?? 1) * 100,
-                          )}pct.${job.outExtension ?? "mp3"}`}
-                          className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
-                        >
-                          Download
-                        </a>
-                      ) : null}
+                      {job.outParts.map((part) => (
+                        <div key={part.url} className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreview({
+                                url: part.url,
+                                name: `${job.file.name}${
+                                  part.count > 1
+                                    ? ` — part ${part.index + 1}/${part.count}`
+                                    : ""
+                                }`,
+                                gain: job.outGain ?? job.gain,
+                                keptVideo: part.keptVideo,
+                              })
+                            }
+                            className="rounded-md bg-white/5 px-2 py-1 text-[11px] text-white/70 hover:bg-white/10"
+                          >
+                            Preview
+                          </button>
+                          <a
+                            href={part.url}
+                            download={`adjusted-${stem(job.file.name)}-${Math.round(
+                              (job.outGain ?? 1) * 100,
+                            )}pct${
+                              part.count > 1
+                                ? `-part${String(part.index + 1).padStart(2, "0")}`
+                                : ""
+                            }.${part.extension}`}
+                            className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                          >
+                            {part.count > 1
+                              ? `Part ${part.index + 1}`
+                              : "Download"}
+                          </a>
+                        </div>
+                      ))}
                       <button
                         type="button"
                         onClick={() => removeJob(job.id)}
@@ -1300,11 +1716,11 @@ export default function AudioAdjusterTool() {
               seeking it is clean — there is no Web Audio tap.
             </li>
             <li>
-              Try a file above ~{minutesForLimit(maxDecodedMb)} min (44.1 kHz
-              stereo): it should be{" "}
-              <strong className="text-amber-300">skipped</strong> with the
-              estimated size, not crash. The decoded limit is adjustable above
-              for calibration — raise it in small steps, then re-add the file.
+              In AAC mode, try a file longer than ~{minutesForLimit(maxDecodedMb)}{" "}
+              min (44.1 kHz stereo). It should now process in parts instead of
+              being skipped; video files split at keyframes. Switch to MP3 to see
+              the whole-file guard skip the same file with its estimated decoded
+              size.
             </li>
             <li>
               Background the app mid-run. Processing pauses, the active timer
@@ -1315,9 +1731,11 @@ export default function AudioAdjusterTool() {
             </li>
             <li>
               AAC is the default: audio becomes .m4a, or .mp4 when a keepable
-              video track (AVC/HEVC) is present. The video is copied unchanged,
-              so there is no video re-encode. MP3 remains available as a
-              compatibility fallback and always drops video.
+              video track (AVC/HEVC) is present. Audio is decoded in small
+              blocks, gained, and re-encoded; the video is copied unchanged, so
+              there is no video re-encode. MP3 remains available as a
+              compatibility fallback, decodes the whole file, and always drops
+              video.
             </li>
             <li>
               Test on iPhone Safari <em>and</em> the installed PWA. If the AAC
