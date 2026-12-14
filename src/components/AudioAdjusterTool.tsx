@@ -707,6 +707,7 @@ export default function AudioAdjusterTool() {
   const jobsRef = useRef<Job[]>([]);
   const outputUrlsRef = useRef<Set<string>>(new Set());
   const previewUrlRef = useRef<string | null>(null);
+  const downloadUrlRef = useRef<string | null>(null);
   const decodeContextRef = useRef<OfflineAudioContext | null>(null);
   const wakeLockRef = useRef<WakeLock | null>(null);
   const gainRef = useRef(1);
@@ -845,6 +846,10 @@ export default function AudioAdjusterTool() {
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
+      }
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+        downloadUrlRef.current = null;
       }
       void wakeLockRef.current?.release();
     };
@@ -1435,6 +1440,20 @@ export default function AudioAdjusterTool() {
     link.href = resolved.url;
     link.download = downloadNameFor(job, part);
     link.rel = "noopener";
+    // Keep at most one recent transient download URL plus a short grace for
+    // the previous one. Downloading six 60 MB parts back-to-back must not
+    // leave hundreds of MB of blobs in memory.
+    if (resolved.transient) {
+      const previous = downloadUrlRef.current;
+      downloadUrlRef.current = resolved.url;
+      if (previous && previous !== resolved.url) {
+        window.setTimeout(() => {
+          if (downloadUrlRef.current !== previous) {
+            URL.revokeObjectURL(previous);
+          }
+        }, 20_000);
+      }
+    }
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -1444,11 +1463,14 @@ export default function AudioAdjusterTool() {
       } — ${bytesToMb(part.size)}`,
     );
     if (resolved.transient) {
-      // Keep the URL alive long enough for iOS to finish saving the file.
-      window.setTimeout(
-        () => URL.revokeObjectURL(resolved.url),
-        TRANSIENT_URL_MS,
-      );
+      const url = resolved.url;
+      // Also give iOS time to finish saving if nothing else is downloaded.
+      window.setTimeout(() => {
+        if (downloadUrlRef.current === url) {
+          URL.revokeObjectURL(url);
+          downloadUrlRef.current = null;
+        }
+      }, TRANSIENT_URL_MS);
     }
   };
 
