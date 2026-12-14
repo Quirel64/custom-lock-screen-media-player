@@ -201,24 +201,26 @@ export default function App() {
                 Audio adjuster — what this tab does
               </h2>
               <p className="mb-3">
-                Bakes a per-file gain into an MP3{" "}
+                Bakes a per-file gain into a new file{" "}
                 <strong className="text-amber-300">entirely on the device</strong>,
                 using offline decoding instead of the Web Audio playback tap that
-                failed. The path is{" "}
-                <code className="text-amber-300">
-                  File → decodeAudioData → scale samples → MP3 → download
-                </code>
-                . No OPFS, IndexedDB, store, or main-engine code is involved.
+                failed. AAC-LC (M4A/MP4) is the default; MP3 is a fallback. Audio
+                is streamed through the decoder in small blocks and re-encoded in
+                parts, while a keepable video track is copied unchanged. Finished
+                parts are written to on-device storage (OPFS) and read back one at
+                a time for preview or download. No upload, store, or main-engine
+                code is involved.
               </p>
               <p className="mb-3 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-100">
-                <strong>Device results (2026-12-10):</strong> a 3.5 min track
-                decodes in ~11 s and exports a ~5 MB MP3 with the gain preserved
-                in VLC and the main player. AAC-LC and Opus are supported on
-                iPhone Safari. Multi-hour files are not viable: a 5.5 h file was
-                silently truncated at ~500 MB decoded (~23 min) and a full
-                attempt crashed the tab. The tool therefore estimates decoded
-                size from metadata, skips oversized files, and rejects a decode
-                whose duration is shorter than the metadata.
+                <strong>Device results (2026-12-14):</strong> a 28:00 video file
+                exported as one part in ~26 s with 150% gain and the original
+                video. A 5.5 h file completed as six AAC audio-only parts
+                (~264 MB total) with clean boundaries. The same 5.5 h file with
+                video kept crashed the iPhone tab on part 6 while every finished
+                part was still held in memory — hence the OPFS part storage. The
+                whole-file decoded-size guard now applies only to MP3 and the
+                fallback: a 28:00 stereo file needs ~565 MB of PCM, past what the
+                iPhone decoder can hold at once.
               </p>
               <p className="text-xs text-amber-200/80">
                 Keep the app in the foreground while processing. The Screen Wake

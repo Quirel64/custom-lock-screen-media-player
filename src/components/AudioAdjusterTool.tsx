@@ -61,13 +61,17 @@ const LIMIT_STORAGE_KEY = "audio-adjuster-max-decoded-mb";
 const AAC_KBPS = 192;
 const MP3_KBPS = 192;
 const MAX_LOGS = 400;
+const PART_MINUTES_KEY = "audio-adjuster-part-minutes";
+const DEFAULT_PART_MINUTES = 60;
 // Output parts are a memory guard for the compressed result, not the decoder.
 // Audio is streamed in small blocks, so decoding memory stays flat regardless
-// of part length. 60 minutes at 192 kbps is ~86 MB per part; video parts are
-// also capped by bytes because BufferTarget holds the whole part in memory.
-const TARGET_PART_SECONDS = 60 * 60;
+// of part length. Parts are also capped by bytes because the in-memory mux
+// target briefly holds the whole part; on iPhone a 60-minute video part blew
+// the tab's memory once earlier parts were also retained.
 const MIN_PART_SECONDS = 30;
-const TARGET_PART_BYTES = 128 * 1024 * 1024;
+const TARGET_PART_BYTES = 96 * 1024 * 1024;
+// Longest download URL lifetime for a part read back from device storage.
+const TRANSIENT_URL_MS = 5 * 60 * 1000;
 
 type OutputFormat = "aac" | "mp3";
 
@@ -83,7 +87,8 @@ type JobStatus =
   | "skipped";
 
 interface OutputPart {
-  url: string;
+  url: string | null;
+  stored: boolean;
   size: number;
   duration: number;
   extension: string;
@@ -114,6 +119,8 @@ interface Preview {
   name: string;
   gain: number;
   keptVideo: boolean;
+  jobId: string;
+  partIndex: number;
 }
 
 function bytesToMb(bytes: number): string {
@@ -156,6 +163,139 @@ function loadDecodedLimit(): number {
     /* storage may be blocked */
   }
   return DEFAULT_MAX_DECODED_MB;
+}
+
+function loadPartMinutes(): number {
+  try {
+    const raw = window.localStorage.getItem(PART_MINUTES_KEY);
+    const value = raw ? Number(raw) : NaN;
+    if (Number.isFinite(value) && value >= 1 && value <= 1440) {
+      return Math.round(value);
+    }
+  } catch {
+    /* storage may be blocked */
+  }
+  return DEFAULT_PART_MINUTES;
+}
+
+const PARTS_ROOT = "audio-adjuster-parts";
+// A new page load starts a new session. Switching tabs inside the app does not
+// reload the page, so it does not wipe the parts; a refresh does, which is what
+// we want because the download links only live for the page session.
+const PARTS_SESSION_ID = `${Date.now().toString(36)}-${Math.random()
+  .toString(36)
+  .slice(2, 8)}`;
+
+let partsStorageReady: Promise<boolean> | null = null;
+
+function getOpfsManager(): StorageManager | null {
+  if (typeof navigator === "undefined") return null;
+  const manager = navigator.storage;
+  if (!manager || typeof manager.getDirectory !== "function") return null;
+  return manager;
+}
+
+/**
+ * Finished parts are written to the origin private file system instead of
+ * being kept alive as object URLs. On iPhone the tab crashed once the finished
+ * parts added up to a few hundred MB of retained memory; on disk they are
+ * effectively free. The store is wiped on the first mount after a page load.
+ */
+function initPartsStorage(): Promise<boolean> {
+  if (partsStorageReady) return partsStorageReady;
+  partsStorageReady = (async () => {
+    try {
+      const manager = getOpfsManager();
+      if (!manager) return false;
+      const root = await manager.getDirectory();
+      try {
+        await root.removeEntry(PARTS_ROOT, { recursive: true });
+      } catch {
+        /* no previous session — removeEntry throws when it is absent */
+      }
+      await root.getDirectoryHandle(PARTS_ROOT, { create: true });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  return partsStorageReady;
+}
+
+async function getJobPartsDirectory(
+  jobId: string,
+  create: boolean,
+): Promise<FileSystemDirectoryHandle | null> {
+  if (!(await initPartsStorage())) return null;
+  try {
+    const manager = getOpfsManager();
+    if (!manager) return null;
+    const root = await manager.getDirectory();
+    const parts = await root.getDirectoryHandle(PARTS_ROOT);
+    const session = await parts.getDirectoryHandle(PARTS_SESSION_ID, {
+      create,
+    });
+    return await session.getDirectoryHandle(jobId, { create });
+  } catch {
+    return null;
+  }
+}
+
+function partFileName(part: {
+  index: number;
+  extension: string;
+}): string {
+  return `part-${String(part.index + 1).padStart(2, "0")}.${part.extension}`;
+}
+
+async function storePartOnDevice(
+  jobId: string,
+  part: { index: number; extension: string },
+  bytes: Uint8Array,
+): Promise<boolean> {
+  const dir = await getJobPartsDirectory(jobId, true);
+  if (!dir) return false;
+  try {
+    const handle = await dir.getFileHandle(partFileName(part), {
+      create: true,
+    });
+    const writable = await handle.createWritable();
+    await writable.write(bytes as BufferSource);
+    await writable.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readStoredPart(
+  jobId: string,
+  part: { index: number; extension: string },
+): Promise<File | null> {
+  const dir = await getJobPartsDirectory(jobId, false);
+  if (!dir) return null;
+  try {
+    const handle = await dir.getFileHandle(partFileName(part));
+    return await handle.getFile();
+  } catch {
+    return null;
+  }
+}
+
+async function deleteStoredJob(jobId: string): Promise<void> {
+  if (!(await initPartsStorage())) return;
+  try {
+    const manager = getOpfsManager();
+    if (!manager) return;
+    const root = await manager.getDirectory();
+    const parts = await root.getDirectoryHandle(PARTS_ROOT);
+    const session = await parts.getDirectoryHandle(PARTS_SESSION_ID, {
+      create: false,
+    });
+    await session.removeEntry(jobId, { recursive: true });
+  } catch {
+    /* already gone */
+  }
 }
 
 function estimatePcmMb(durationSeconds: number, channels: number | null): number {
@@ -296,7 +436,7 @@ interface PlannedPart {
 }
 
 interface AacPartResult {
-  blob: Blob;
+  bytes: ArrayBuffer;
   duration: number;
 }
 
@@ -309,22 +449,24 @@ interface AacPartResult {
 async function planParts(
   duration: number,
   videoTrack: InputVideoTrack | null,
+  targetSeconds: number,
 ): Promise<PlannedPart[]> {
   if (!(duration > 0)) return [{ start: 0, end: 0 }];
+  const requested = Math.max(1, targetSeconds);
 
   const boundaries = [0];
   if (videoTrack) {
     // Parts are bounded by both time and compressed bytes. A high-bitrate
     // video would otherwise produce a multi-gigabyte single part, which the
     // in-memory mux target cannot hold on a phone.
-    let maxPartSeconds = TARGET_PART_SECONDS;
+    let maxPartSeconds = requested;
     try {
       const videoBitrate = await videoTrack.getAverageBitrate();
       if (videoBitrate && videoBitrate > 0) {
         const bytesPerSecond =
           videoBitrate / 8 + (AAC_KBPS * 1000) / 8;
         maxPartSeconds = Math.min(
-          TARGET_PART_SECONDS,
+          requested,
           Math.max(MIN_PART_SECONDS, TARGET_PART_BYTES / bytesPerSecond),
         );
       }
@@ -353,11 +495,12 @@ async function planParts(
       cursor = candidate;
     }
   } else {
-    // No video to keep: arbitrary audio boundaries are fine.
+    // No video to keep: arbitrary audio boundaries are fine, so the chosen
+    // part length is exact.
     for (
-      let boundary = TARGET_PART_SECONDS;
+      let boundary = requested;
       boundary < duration - 0.5;
-      boundary += TARGET_PART_SECONDS
+      boundary += requested
     ) {
       boundaries.push(boundary);
     }
@@ -475,6 +618,7 @@ async function encodeAacPart(params: {
     let lastAudioEnd = part.start;
     let lastPct = -1;
     const audioSink = new AudioSampleSink(audioTrack);
+    let blocksSeen = 0;
     for await (const sample of audioSink.samples(part.start, part.end)) {
       lastAudioEnd = Math.max(
         lastAudioEnd,
@@ -482,6 +626,10 @@ async function encodeAacPart(params: {
       );
       await audioSource.add(sample);
       sample.close();
+      blocksSeen += 1;
+      // Let the page paint and process input between decode blocks. Without
+      // this the main thread can starve for minutes and the UI appears hung.
+      if (blocksSeen % 32 === 0) await yieldToUi();
 
       const pct = Math.min(
         95,
@@ -515,6 +663,7 @@ async function encodeAacPart(params: {
       }
 
       let firstVideoPacket = true;
+      let packetsSeen = 0;
       for await (const packet of sink.packets(startPacket, endPacket)) {
         const shifted = new EncodedPacket(
           packet.data,
@@ -530,6 +679,8 @@ async function encodeAacPart(params: {
           firstVideoPacket && decoderConfig ? { decoderConfig } : undefined,
         );
         firstVideoPacket = false;
+        packetsSeen += 1;
+        if (packetsSeen % 64 === 0) await yieldToUi();
       }
       videoSource.close();
     }
@@ -539,9 +690,7 @@ async function encodeAacPart(params: {
     if (!bytes) throw new Error("muxer produced no output");
     onProgress(1);
     return {
-      blob: new Blob([bytes], {
-        type: videoSource ? "video/mp4" : "audio/mp4",
-      }),
+      bytes,
       duration: Math.max(0.001, lastAudioEnd - part.start),
     };
   } catch (error) {
@@ -557,16 +706,27 @@ async function encodeAacPart(params: {
 export default function AudioAdjusterTool() {
   const jobsRef = useRef<Job[]>([]);
   const outputUrlsRef = useRef<Set<string>>(new Set());
+  const previewUrlRef = useRef<string | null>(null);
   const decodeContextRef = useRef<OfflineAudioContext | null>(null);
   const wakeLockRef = useRef<WakeLock | null>(null);
   const gainRef = useRef(1);
   const formatRef = useRef<OutputFormat>("aac");
   const keepVideoRef = useRef(true);
+  const partMinutesRef = useRef<number>(loadPartMinutes());
 
   const [jobs, setJobsState] = useState<Job[]>([]);
   const [gain, setGain] = useState(1);
   const [format, setFormat] = useState<OutputFormat>("aac");
   const [keepVideo, setKeepVideo] = useState(true);
+  const [partMinutes, setPartMinutes] = useState<number>(() =>
+    loadPartMinutes(),
+  );
+  const [partDraft, setPartDraft] = useState<string>(() =>
+    String(loadPartMinutes()),
+  );
+  const [storageAvailable, setStorageAvailable] = useState<boolean | null>(
+    null,
+  );
   const [maxDecodedMb, setMaxDecodedMb] = useState<number>(() =>
     loadDecodedLimit(),
   );
@@ -672,9 +832,20 @@ export default function AudioAdjusterTool() {
   }, [running]);
 
   useEffect(() => {
+    let alive = true;
+    // The first mount after a page load wipes the previous session's parts.
+    // A tab switch inside the app does not reload, so parts survive it.
+    void initPartsStorage().then((ok) => {
+      if (alive) setStorageAvailable(ok);
+    });
     return () => {
+      alive = false;
       outputUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       outputUrlsRef.current.clear();
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
       void wakeLockRef.current?.release();
     };
   }, []);
@@ -838,6 +1009,7 @@ export default function AudioAdjusterTool() {
         outParts: [
           {
             url,
+            stored: false,
             size: blob.size,
             duration: buffer.duration,
             extension: "mp3",
@@ -848,11 +1020,14 @@ export default function AudioAdjusterTool() {
         ],
         outGain: appliedGain,
       });
+      releasePreviewUrl();
       setPreview({
         url,
         name: job.file.name,
         gain: appliedGain,
         keptVideo: false,
+        jobId: job.id,
+        partIndex: 0,
       });
       log(
         `${job.file.name}: .mp3 ready in ${encodeMs}ms — ${bytesToMb(
@@ -895,6 +1070,8 @@ export default function AudioAdjusterTool() {
       source: new BlobSource(job.file),
     });
     const createdUrls: string[] = [];
+    let storedBytes = 0;
+    let storedCount = 0;
 
     try {
       if (!(await input.canRead())) {
@@ -976,6 +1153,7 @@ export default function AudioAdjusterTool() {
       const parts = await planParts(
         duration,
         videoCodec ? videoTrack : null,
+        partMinutesRef.current * 60,
       );
       log(
         `${job.file.name}: streaming ${parts.length} part${
@@ -1042,22 +1220,47 @@ export default function AudioAdjusterTool() {
         });
 
         lastAudioEnd = part.start + result.duration;
-        const url = URL.createObjectURL(result.blob);
-        createdUrls.push(url);
-        outputUrlsRef.current.add(url);
+        const extension = videoCodec ? "mp4" : "m4a";
+        const stored = await storePartOnDevice(
+          job.id,
+          { index, extension },
+          new Uint8Array(result.bytes),
+        );
+        let url: string | null = null;
+        if (!stored) {
+          // No device storage: fall back to the old in-memory object URL.
+          const blob = new Blob([result.bytes as BlobPart], {
+            type: videoCodec ? "video/mp4" : "audio/mp4",
+          });
+          url = URL.createObjectURL(blob);
+          outputUrlsRef.current.add(url);
+          createdUrls.push(url);
+        } else {
+          storedBytes += result.bytes.byteLength;
+          storedCount += 1;
+        }
         results.push({
           url,
-          size: result.blob.size,
+          stored,
+          size: result.bytes.byteLength,
           duration: result.duration,
-          extension: videoCodec ? "mp4" : "m4a",
+          extension,
           keptVideo: Boolean(videoCodec),
           index,
           count: parts.length,
         });
         log(
           `${job.file.name}: part ${index + 1}/${parts.length} — ${bytesToMb(
-            result.blob.size,
-          )}`,
+            result.bytes.byteLength,
+          )}${stored ? " (saved on device)" : " (kept in memory)"}`,
+        );
+      }
+
+      if (storedCount > 0) {
+        log(
+          `${job.file.name}: ${storedCount} part${
+            storedCount === 1 ? "" : "s"
+          } (${bytesToMb(storedBytes)}) saved to device storage — preview or download reads one part at a time.`,
         );
       }
 
@@ -1087,14 +1290,7 @@ export default function AudioAdjusterTool() {
         outGain: appliedGain,
       });
       const first = results[0];
-      if (first) {
-        setPreview({
-          url: first.url,
-          name: job.file.name,
-          gain: appliedGain,
-          keptVideo: first.keptVideo,
-        });
-      }
+      if (first) void showPreview(job, first);
       log(
         `${job.file.name}: AAC ready in ${encodeMs}ms — ${bytesToMb(
           totalBytes,
@@ -1105,6 +1301,9 @@ export default function AudioAdjusterTool() {
         URL.revokeObjectURL(url);
         outputUrlsRef.current.delete(url);
       });
+      if (storedCount > 0) {
+        void deleteStoredJob(job.id);
+      }
       const failure = String(error);
       if (/truncated/i.test(failure)) {
         patch(job.id, {
@@ -1165,11 +1364,91 @@ export default function AudioAdjusterTool() {
     patch(id, { gain: clamped });
   };
 
+  const releasePreviewUrl = () => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+  };
+
   const releaseJobUrls = (job: Job) => {
     for (const part of job.outParts) {
-      URL.revokeObjectURL(part.url);
-      outputUrlsRef.current.delete(part.url);
-      if (preview?.url === part.url) setPreview(null);
+      if (part.url) {
+        URL.revokeObjectURL(part.url);
+        outputUrlsRef.current.delete(part.url);
+      }
+    }
+    if (preview?.jobId === job.id) {
+      releasePreviewUrl();
+      setPreview(null);
+    }
+  };
+
+  const downloadNameFor = (job: Job, part: OutputPart) =>
+    `adjusted-${stem(job.file.name)}-${Math.round(
+      (job.outGain ?? 1) * 100,
+    )}pct${
+      part.count > 1
+        ? `-part${String(part.index + 1).padStart(2, "0")}`
+        : ""
+    }.${part.extension}`;
+
+  /** Read one stored part on demand; never keep every finished part in RAM. */
+  const resolvePartUrl = async (
+    job: Job,
+    part: OutputPart,
+  ): Promise<{ url: string; transient: boolean } | null> => {
+    if (part.url) return { url: part.url, transient: false };
+    const file = await readStoredPart(job.id, part);
+    if (!file) {
+      log(
+        `${job.file.name}: part ${
+          part.index + 1
+        } is no longer in device storage — re-run the export.`,
+      );
+      return null;
+    }
+    return { url: URL.createObjectURL(file), transient: true };
+  };
+
+  const showPreview = async (job: Job, part: OutputPart) => {
+    const resolved = await resolvePartUrl(job, part);
+    if (!resolved) return;
+    releasePreviewUrl();
+    if (resolved.transient) previewUrlRef.current = resolved.url;
+    setPreview({
+      url: resolved.url,
+      name: `${job.file.name}${
+        part.count > 1 ? ` — part ${part.index + 1}/${part.count}` : ""
+      }`,
+      gain: job.outGain ?? job.gain,
+      keptVideo: part.keptVideo,
+      jobId: job.id,
+      partIndex: part.index,
+    });
+  };
+
+  const downloadPart = async (job: Job, part: OutputPart) => {
+    const resolved = await resolvePartUrl(job, part);
+    if (!resolved) return;
+    const link = document.createElement("a");
+    link.href = resolved.url;
+    link.download = downloadNameFor(job, part);
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    log(
+      `${job.file.name}: download started for part ${part.index + 1}/${
+        part.count
+      } — ${bytesToMb(part.size)}`,
+    );
+    if (resolved.transient) {
+      // Keep the URL alive long enough for iOS to finish saving the file.
+      window.setTimeout(
+        () => URL.revokeObjectURL(resolved.url),
+        TRANSIENT_URL_MS,
+      );
     }
   };
 
@@ -1220,17 +1499,44 @@ export default function AudioAdjusterTool() {
     );
   };
 
+  const applyPartMinutes = (minutes: number) => {
+    if (!Number.isFinite(minutes)) {
+      log("part length must be a number of minutes");
+      return;
+    }
+    const clamped = Math.max(1, Math.min(1440, Math.round(minutes)));
+    partMinutesRef.current = clamped;
+    setPartMinutes(clamped);
+    setPartDraft(String(clamped));
+    try {
+      window.localStorage.setItem(PART_MINUTES_KEY, String(clamped));
+    } catch {
+      /* storage may be blocked */
+    }
+    log(
+      `part length set to ${clamped} min — AAC output only; video parts snap to keyframes`,
+    );
+  };
+
   const removeJob = (id: string) => {
     const job = jobsRef.current.find((item) => item.id === id);
-    if (job) releaseJobUrls(job);
+    if (job) {
+      releaseJobUrls(job);
+      void deleteStoredJob(job.id);
+    }
     commit(jobsRef.current.filter((item) => item.id !== id));
   };
 
   const clearFinished = () => {
     const keep: Job[] = [];
     for (const job of jobsRef.current) {
-      if (job.status === "done" || job.status === "error" || job.status === "skipped") {
+      if (
+        job.status === "done" ||
+        job.status === "error" ||
+        job.status === "skipped"
+      ) {
         releaseJobUrls(job);
+        void deleteStoredJob(job.id);
       } else {
         keep.push(job);
       }
@@ -1305,6 +1611,17 @@ export default function AudioAdjusterTool() {
   };
 
   const pendingCount = jobs.filter((job) => job.status === "pending").length;
+  const outputTotals = jobs.reduce(
+    (acc, job) => {
+      for (const part of job.outParts) {
+        acc.bytes += part.size;
+        acc.parts += 1;
+        if (part.stored) acc.stored += part.size;
+      }
+      return acc;
+    },
+    { bytes: 0, parts: 0, stored: 0 },
+  );
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6 overflow-x-hidden lg:grid-cols-[1.05fr_0.95fr]">
@@ -1365,10 +1682,12 @@ export default function AudioAdjusterTool() {
 
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
-            and long files are written as parts (up to ~60 minutes each, or
-            smaller when a high-bitrate video would make one part too large)
-            instead of being skipped. The limit below applies only to whole-file
-            decoding — MP3 and the automatic fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
+            and long files are written as parts instead of being skipped. The
+            part length is adjustable above; finished parts are saved to device
+            storage (OPFS) and read back one at a time for preview or download,
+            so a multi-hour export does not keep hundreds of MB of finished
+            output in RAM. The limit below applies only to whole-file decoding —
+            MP3 and the automatic fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
             size is duration × channels; a 5.1 file uses ~3× the memory of stereo
             at the same length. That whole-file limit exists because a 28:00
@@ -1410,6 +1729,51 @@ export default function AudioAdjusterTool() {
             hit on iPhone are the decoder's peak, not a safe target; 350–400 MB
             leaves headroom. The value is stored only on this device.
           </p>
+
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
+            <label htmlFor="part-minutes">Part length (min)</label>
+            <input
+              id="part-minutes"
+              type="number"
+              min={1}
+              max={1440}
+              step={1}
+              value={partDraft}
+              disabled={running}
+              onChange={(event) => setPartDraft(event.target.value)}
+              className="w-20 rounded-md border border-white/10 bg-black/40 px-2 py-1 text-white/80 disabled:opacity-40"
+            />
+            <button
+              type="button"
+              onClick={() => applyPartMinutes(Number(partDraft))}
+              disabled={running}
+              className={buttonClass}
+            >
+              Apply
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPartMinutes(DEFAULT_PART_MINUTES)}
+              disabled={running}
+              className={buttonClass}
+            >
+              Reset 60
+            </button>
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-white/35">
+            Current: <strong className="text-white/50">{partMinutes} min</strong>.
+            Applies to AAC output. Audio-only parts split at exactly this length;
+            video parts split at the nearest earlier keyframe, and a high-bitrate
+            video is capped by size (~96 MB per part) regardless of this value.
+            MP3 always exports one file. The value is stored only on this device.
+          </p>
+          {storageAvailable === false ? (
+            <p className="mt-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100">
+              Device storage (OPFS) is unavailable in this browser. Finished
+              parts stay in memory, so a long multi-part export can hit the
+              iPhone tab limit. Try Safari/PWA, or export a shorter range.
+            </p>
+          ) : null}
 
           <div className="mt-4">
             <div className="flex items-center justify-between text-xs text-white/60">
@@ -1525,6 +1889,22 @@ export default function AudioAdjusterTool() {
               {jobs.length} file{jobs.length === 1 ? "" : "s"}
             </span>
           </div>
+          {outputTotals.parts > 0 ? (
+            <p className="mt-1 text-[11px] text-white/40">
+              Output: {outputTotals.parts} part
+              {outputTotals.parts === 1 ? "" : "s"} ·{" "}
+              {bytesToMb(outputTotals.bytes)}
+              {storageAvailable === false || outputTotals.stored === 0
+                ? " · kept in memory"
+                : outputTotals.stored === outputTotals.bytes
+                  ? ` · ${bytesToMb(outputTotals.stored)} on device`
+                  : ` · ${bytesToMb(
+                      outputTotals.stored,
+                    )} on device, ${bytesToMb(
+                      outputTotals.bytes - outputTotals.stored,
+                    )} in memory`}
+            </p>
+          ) : null}
           {jobs.length === 0 ? (
             <p className="mt-2 text-xs text-white/40">
               No files yet. Add one or more audio files above.
@@ -1628,40 +2008,23 @@ export default function AudioAdjusterTool() {
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1">
                       {job.outParts.map((part) => (
-                        <div key={part.url} className="flex items-center gap-1">
+                        <div key={part.index} className="flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() =>
-                              setPreview({
-                                url: part.url,
-                                name: `${job.file.name}${
-                                  part.count > 1
-                                    ? ` — part ${part.index + 1}/${part.count}`
-                                    : ""
-                                }`,
-                                gain: job.outGain ?? job.gain,
-                                keptVideo: part.keptVideo,
-                              })
-                            }
+                            onClick={() => void showPreview(job, part)}
                             className="rounded-md bg-white/5 px-2 py-1 text-[11px] text-white/70 hover:bg-white/10"
                           >
                             Preview
                           </button>
-                          <a
-                            href={part.url}
-                            download={`adjusted-${stem(job.file.name)}-${Math.round(
-                              (job.outGain ?? 1) * 100,
-                            )}pct${
-                              part.count > 1
-                                ? `-part${String(part.index + 1).padStart(2, "0")}`
-                                : ""
-                            }.${part.extension}`}
+                          <button
+                            type="button"
+                            onClick={() => void downloadPart(job, part)}
                             className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
                           >
                             {part.count > 1
                               ? `Part ${part.index + 1}`
                               : "Download"}
-                          </a>
+                          </button>
                         </div>
                       ))}
                       <button
@@ -1718,9 +2081,12 @@ export default function AudioAdjusterTool() {
             <li>
               In AAC mode, try a file longer than ~{minutesForLimit(maxDecodedMb)}{" "}
               min (44.1 kHz stereo). It should now process in parts instead of
-              being skipped; video files split at keyframes. Switch to MP3 to see
-              the whole-file guard skip the same file with its estimated decoded
-              size.
+              being skipped; video files split at keyframes. Set Part length to a
+              small value to force a quick multi-part run: each finished part is
+              saved to device storage and can be previewed or downloaded on its
+              own, and a page refresh clears the stored parts. Switch to MP3 to
+              see the whole-file guard skip the same file with its estimated
+              decoded size.
             </li>
             <li>
               Background the app mid-run. Processing pauses, the active timer
