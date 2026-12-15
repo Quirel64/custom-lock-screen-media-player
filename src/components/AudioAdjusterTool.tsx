@@ -14,8 +14,10 @@ import {
   Mp4OutputFormat,
   Output,
   Quality,
+  StreamTarget,
   type InputAudioTrack,
   type InputVideoTrack,
+  type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
 
@@ -50,7 +52,14 @@ import {
  * small decoded block, and feeds it to AudioSampleSource, so only a few decoded
  * blocks are alive at once. Long inputs are written as ~60-minute MP4 parts,
  * split at video keyframes when video is copied. This removes the ~17-minute
- * decoded-PCM ceiling; the remaining limit is the output blob size.
+ * decoded-PCM ceiling.
+ *
+ * Part streaming (2026-12-14): parts were still muxed into a BufferTarget, so
+ * each one briefly held 60-90 MB (plus a copy for the OPFS write) and the tab
+ * crashed on repeated 5.5 h runs. Parts now go through a StreamTarget into the
+ * OPFS file in 4 MB chunks with fastStart disabled, so memory stays flat per
+ * part. The previous run's preview element is also torn down before a new run,
+ * because a mounted <video> keeps a decoder and read-ahead alive.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -268,6 +277,121 @@ async function storePartOnDevice(
   }
 }
 
+interface StoredPartWriter {
+  target: StreamTarget;
+  /** Resolves once the file is committed, with its final byte length. */
+  finish: () => Promise<number>;
+  abort: () => Promise<void>;
+}
+
+let partsPositionalWrites: Promise<boolean> | null = null;
+
+/**
+ * StreamTarget writes each chunk at an explicit byte offset. That is standard
+ * FileSystemWritableFileStream behaviour, but a browser that only supports
+ * plain sequential writes would fail halfway through a part. Probe it once and
+ * fall back to the buffered path when it is missing.
+ */
+function supportsPositionalOpfsWrites(): Promise<boolean> {
+  if (partsPositionalWrites) return partsPositionalWrites;
+  partsPositionalWrites = (async () => {
+    const probeJob = "position-probe";
+    const dir = await getJobPartsDirectory(probeJob, true);
+    if (!dir) return false;
+    try {
+      const handle = await dir.getFileHandle("probe.bin", { create: true });
+      const writer = (await handle.createWritable()).getWriter();
+      await writer.write({
+        type: "write",
+        position: 0,
+        data: new Uint8Array([1, 2, 3, 4]),
+      });
+      await writer.write({
+        type: "write",
+        position: 8,
+        data: new Uint8Array([5, 6, 7, 8]),
+      });
+      await writer.close();
+      const file = await (await dir.getFileHandle("probe.bin")).getFile();
+      if (file.size !== 12) return false;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return bytes[0] === 1 && bytes[3] === 4 && bytes[8] === 5 && bytes[11] === 8;
+    } catch {
+      return false;
+    } finally {
+      void deleteStoredJob(probeJob);
+    }
+  })();
+  return partsPositionalWrites;
+}
+
+/**
+ * Stream a part straight into an OPFS file instead of muxing it into a RAM
+ * buffer first. The buffer target used to hold the whole finished part (60-90
+ * MB per hour of video) and hand a second copy to the file write; on iPhone
+ * that per-part spike is what pushed later runs in the same page session into
+ * lag and crashes. With a stream target the muxer writes in small chunks, so
+ * only a few MB are ever alive and the bytes never touch a JS ArrayBuffer.
+ */
+async function openStoredPartWriter(
+  jobId: string,
+  part: { index: number; extension: string },
+): Promise<StoredPartWriter | null> {
+  const dir = await getJobPartsDirectory(jobId, true);
+  if (!dir) return null;
+  if (!(await supportsPositionalOpfsWrites())) return null;
+  const name = partFileName(part);
+  let writer: WritableStreamDefaultWriter<FileSystemWriteChunkType>;
+  try {
+    const handle = await dir.getFileHandle(name, { create: true });
+    writer = (await handle.createWritable()).getWriter();
+  } catch {
+    return null;
+  }
+  let closed = false;
+  const target = new StreamTarget(
+    new WritableStream<StreamTargetChunk>({
+      write: (chunk) =>
+        writer.write({
+          type: "write",
+          position: chunk.position,
+          data: chunk.data,
+        }),
+      close: async () => {
+        closed = true;
+        await writer.close();
+      },
+      abort: async () => {
+        closed = true;
+        await writer.abort();
+      },
+    }),
+    // Chunked writes keep the RAM ceiling at ~3 chunks while still writing
+    // large enough blocks that OPFS is not hammered with tiny writes.
+    { chunked: true, chunkSize: 4 * 1024 * 1024 },
+  );
+  return {
+    target,
+    finish: async () => {
+      if (!closed) await writer.close();
+      const file = await (await dir.getFileHandle(name)).getFile();
+      return file.size;
+    },
+    abort: async () => {
+      try {
+        if (!closed) await writer.abort();
+      } catch {
+        /* stream already torn down */
+      }
+      try {
+        await dir.removeEntry(name);
+      } catch {
+        /* nothing was stored */
+      }
+    },
+  };
+}
+
 async function readStoredPart(
   jobId: string,
   part: { index: number; extension: string },
@@ -436,7 +560,6 @@ interface PlannedPart {
 }
 
 interface AacPartResult {
-  bytes: ArrayBuffer;
   duration: number;
 }
 
@@ -566,8 +689,9 @@ async function encodeAacPart(params: {
   sourceChannels: number;
   sourceRate: number;
   bitrate: number;
+  target: BufferTarget | StreamTarget;
   onProgress: (fraction: number) => void;
-}): Promise<AacPartResult> {
+}): Promise<{ duration: number }> {
   const {
     audioTrack,
     videoTrack,
@@ -582,12 +706,17 @@ async function encodeAacPart(params: {
     sourceChannels,
     sourceRate,
     bitrate,
+    target,
     onProgress,
   } = params;
 
   const output = new Output({
-    format: new Mp4OutputFormat(),
-    target: new BufferTarget(),
+    // Streaming to disk needs the moov box written at the end; buffering the
+    // whole file in memory is exactly what we are trying to avoid.
+    format: new Mp4OutputFormat(
+      target instanceof StreamTarget ? { fastStart: false } : undefined,
+    ),
+    target,
   });
 
   const audioSource = new AudioSampleSource({
@@ -686,11 +815,8 @@ async function encodeAacPart(params: {
     }
 
     await output.finalize();
-    const bytes = output.target.buffer;
-    if (!bytes) throw new Error("muxer produced no output");
     onProgress(1);
     return {
-      bytes,
       duration: Math.max(0.001, lastAudioEnd - part.start),
     };
   } catch (error) {
@@ -1193,62 +1319,87 @@ export default function AudioAdjusterTool() {
           )}–${secondsToClock(part.end)})…`,
         });
 
-        const result = await encodeAacPart({
-          audioTrack,
-          videoTrack: videoCodec ? videoTrack : null,
-          videoCodec,
-          decoderConfig,
-          rotation,
-          part,
-          totalDuration: duration,
-          gain: appliedGain,
-          channels,
-          sampleRate,
-          sourceChannels,
-          sourceRate,
-          bitrate,
-          onProgress: (fraction) => {
-            const now = performance.now();
-            if (
-              now - lastProgressAt > 250 ||
-              fraction >= 1
-            ) {
-              lastProgressAt = now;
-              patch(job.id, {
-                progress: Math.min(
-                  0.999,
-                  (index + fraction) / parts.length,
-                ),
-              });
-            }
-          },
-        });
-
-        lastAudioEnd = part.start + result.duration;
         const extension = videoCodec ? "mp4" : "m4a";
-        const stored = await storePartOnDevice(
-          job.id,
-          { index, extension },
-          new Uint8Array(result.bytes),
-        );
-        let url: string | null = null;
-        if (!stored) {
-          // No device storage: fall back to the old in-memory object URL.
-          const blob = new Blob([result.bytes as BlobPart], {
-            type: videoCodec ? "video/mp4" : "audio/mp4",
+        const partSpec = { index, extension };
+        // Stream into the device file when OPFS works; only fall back to a RAM
+        // buffer (and then optionally to an in-memory object URL) when it does
+        // not, so the finish-per-part path never changes in a broken browser.
+        const storedWriter = await openStoredPartWriter(job.id, partSpec);
+        const bufferTarget = storedWriter ? null : new BufferTarget();
+
+        let encoded: AacPartResult;
+        try {
+          encoded = await encodeAacPart({
+            audioTrack,
+            videoTrack: videoCodec ? videoTrack : null,
+            videoCodec,
+            decoderConfig,
+            rotation,
+            part,
+            totalDuration: duration,
+            gain: appliedGain,
+            channels,
+            sampleRate,
+            sourceChannels,
+            sourceRate,
+            bitrate,
+            target: storedWriter?.target ?? bufferTarget!,
+            onProgress: (fraction) => {
+              const now = performance.now();
+              if (
+                now - lastProgressAt > 250 ||
+                fraction >= 1
+              ) {
+                lastProgressAt = now;
+                patch(job.id, {
+                  progress: Math.min(
+                    0.999,
+                    (index + fraction) / parts.length,
+                  ),
+                });
+              }
+            },
           });
-          url = URL.createObjectURL(blob);
-          outputUrlsRef.current.add(url);
-          createdUrls.push(url);
+        } catch (error) {
+          if (storedWriter) await storedWriter.abort();
+          throw error;
+        }
+
+        lastAudioEnd = part.start + encoded.duration;
+        let size: number;
+        let stored: boolean;
+        let url: string | null = null;
+        if (storedWriter) {
+          size = await storedWriter.finish();
+          stored = true;
         } else {
-          storedBytes += result.bytes.byteLength;
+          const bytes = bufferTarget!.buffer;
+          if (!bytes) throw new Error("muxer produced no output");
+          size = bytes.byteLength;
+          stored = await storePartOnDevice(
+            job.id,
+            partSpec,
+            new Uint8Array(bytes),
+          );
+          if (!stored) {
+            // No device storage: fall back to the old in-memory object URL.
+            const blob = new Blob([bytes], {
+              type: videoCodec ? "video/mp4" : "audio/mp4",
+            });
+            url = URL.createObjectURL(blob);
+            outputUrlsRef.current.add(url);
+            createdUrls.push(url);
+          }
+        }
+        if (stored) {
+          storedBytes += size;
           storedCount += 1;
         }
         results.push({
           url,
           stored,
-          size: result.bytes.byteLength,
-          duration: result.duration,
+          size,
+          duration: encoded.duration,
           extension,
           keptVideo: Boolean(videoCodec),
           index,
@@ -1256,9 +1407,16 @@ export default function AudioAdjusterTool() {
         });
         log(
           `${job.file.name}: part ${index + 1}/${parts.length} — ${bytesToMb(
-            result.bytes.byteLength,
+            size,
           )}${stored ? " (saved on device)" : " (kept in memory)"}`,
         );
+
+        // Let the page paint and give the browser's allocator a chance to
+        // reclaim the finished part's buffers before the next one starts.
+        if (index < parts.length - 1) {
+          await yieldToUi();
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
       }
 
       if (storedCount > 0) {
@@ -1334,6 +1492,19 @@ export default function AudioAdjusterTool() {
       log("nothing pending — add files or clear finished ones");
       return;
     }
+    // A mounted preview <video>/<audio> keeps a decoder, an open file and its
+    // read-ahead alive. Leaving the previous run's preview on screen through
+    // the next export is what made repeated long runs degrade while the first
+    // run in a page session stayed clean, so drop it before starting.
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current);
+      downloadUrlRef.current = null;
+    }
+    setPreview(null);
     setRunning(true);
     log(
       `processing ${pending.length} file(s) as ${formatRef.current.toUpperCase()}${
@@ -1705,10 +1876,11 @@ export default function AudioAdjusterTool() {
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
-            part length is adjustable above; finished parts are saved to device
-            storage (OPFS) and read back one at a time for preview or download,
-            so a multi-hour export does not keep hundreds of MB of finished
-            output in RAM. The limit below applies only to whole-file decoding —
+            part length is adjustable above; each finished part is muxed
+            straight into device storage (OPFS) in small chunks, then read back
+            one at a time for preview or download — no finished part is ever
+            held whole in RAM, so a multi-hour export does not grow with the
+            number of parts. The limit below applies only to whole-file decoding —
             MP3 and the automatic fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
             size is duration × channels; a 5.1 file uses ~3× the memory of stereo
@@ -2105,10 +2277,11 @@ export default function AudioAdjusterTool() {
               min (44.1 kHz stereo). It should now process in parts instead of
               being skipped; video files split at keyframes. Set Part length to a
               small value to force a quick multi-part run: each finished part is
-              saved to device storage and can be previewed or downloaded on its
-              own, and a page refresh clears the stored parts. Switch to MP3 to
-              see the whole-file guard skip the same file with its estimated
-              decoded size.
+              streamed straight to device storage and can be previewed or
+              downloaded on its own, and a page refresh clears the stored parts.
+              Starting a new run drops the previous preview. Switch to MP3 to see
+              the whole-file guard skip the same file with its estimated decoded
+              size.
             </li>
             <li>
               Background the app mid-run. Processing pauses, the active timer
