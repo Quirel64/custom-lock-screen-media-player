@@ -2,24 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { Mp3Encoder } from "@breezystack/lamejs";
 import {
   ALL_FORMATS,
-  AudioSample,
-  AudioSampleSink,
-  AudioSampleSource,
   BlobSource,
   BufferTarget,
-  EncodedPacket,
   EncodedPacketSink,
-  EncodedVideoPacketSource,
   Input,
-  Mp4OutputFormat,
-  Output,
-  Quality,
   StreamTarget,
-  type InputAudioTrack,
   type InputVideoTrack,
   type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
+import { encodeAacPart, partFileName, type PlannedPart } from "../lib/aacEncode";
+import { AacWorkerError, encodeAacPartInWorker } from "../lib/aacWorkerClient";
 
 /**
  * Audio adjuster tool: bakes a gain into a file entirely on-device.
@@ -104,6 +97,13 @@ interface OutputPart {
   keptVideo: boolean;
   index: number;
   count: number;
+}
+
+interface PartOutcome {
+  duration: number;
+  size: number;
+  stored: boolean;
+  url: string | null;
 }
 
 interface Job {
@@ -248,13 +248,6 @@ async function getJobPartsDirectory(
   } catch {
     return null;
   }
-}
-
-function partFileName(part: {
-  index: number;
-  extension: string;
-}): string {
-  return `part-${String(part.index + 1).padStart(2, "0")}.${part.extension}`;
 }
 
 async function storePartOnDevice(
@@ -554,15 +547,6 @@ async function encodeMp3(
 
 type WakeLock = { release: () => Promise<void> };
 
-interface PlannedPart {
-  start: number;
-  end: number;
-}
-
-interface AacPartResult {
-  duration: number;
-}
-
 /**
  * Split the input into output parts. Audio-only files use fixed boundaries;
  * video files use keyframes so every copied video packet can be decoded from
@@ -636,199 +620,6 @@ async function planParts(
   }));
 }
 
-/**
- * Scale a decoded block by `gain` and move it onto the part's local timeline.
- * AudioSampleSource calls this after remixing/resampling, so the block already
- * has the final channel count and sample rate. Clamping keeps boosted peaks
- * from overflowing the AAC encoder.
- */
-function gainAndShiftSample(
-  sample: AudioSample,
-  gain: number,
-  shift: number,
-): AudioSample {
-  const timestamp = sample.timestamp - shift;
-  if (gain === 1) {
-    sample.setTimestamp(timestamp);
-    return sample;
-  }
-
-  const data = new Float32Array(sample.numberOfFrames * sample.numberOfChannels);
-  sample.copyTo(data, { planeIndex: 0, format: "f32" });
-  for (let i = 0; i < data.length; i += 1) {
-    const scaled = data[i] * gain;
-    data[i] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
-  }
-  const adjusted = new AudioSample({
-    data,
-    format: "f32",
-    numberOfChannels: sample.numberOfChannels,
-    sampleRate: sample.sampleRate,
-    timestamp,
-  });
-  sample.close();
-  return adjusted;
-}
-
-/**
- * Decode, gain, and AAC-encode one part. Video packets are copied verbatim
- * (except for the part-relative timestamp shift), so there is no video
- * generation loss.
- */
-async function encodeAacPart(params: {
-  audioTrack: InputAudioTrack;
-  videoTrack: InputVideoTrack | null;
-  videoCodec: VideoCodec | null;
-  decoderConfig: VideoDecoderConfig | null;
-  rotation: 0 | 90 | 180 | 270;
-  part: PlannedPart;
-  totalDuration: number;
-  gain: number;
-  channels: number;
-  sampleRate: number;
-  sourceChannels: number;
-  sourceRate: number;
-  bitrate: number;
-  target: BufferTarget | StreamTarget;
-  onProgress: (fraction: number) => void;
-}): Promise<{ duration: number }> {
-  const {
-    audioTrack,
-    videoTrack,
-    videoCodec,
-    decoderConfig,
-    rotation,
-    part,
-    totalDuration,
-    gain,
-    channels,
-    sampleRate,
-    sourceChannels,
-    sourceRate,
-    bitrate,
-    target,
-    onProgress,
-  } = params;
-
-  const output = new Output({
-    // Streaming to disk needs the moov box written at the end; buffering the
-    // whole file in memory is exactly what we are trying to avoid.
-    format: new Mp4OutputFormat(
-      target instanceof StreamTarget ? { fastStart: false } : undefined,
-    ),
-    target,
-  });
-
-  const audioSource = new AudioSampleSource({
-    codec: "aac",
-    quality: new Quality({ bitrate }),
-    transform: {
-      // Only ask for a remix/resample when the source actually differs; an
-      // unnecessary pass through the resampler adds a few seconds of latency.
-      ...(channels !== sourceChannels ? { numberOfChannels: channels } : {}),
-      ...(sampleRate !== sourceRate ? { sampleRate } : {}),
-      process: (sample) =>
-        gainAndShiftSample(sample, gain, part.start),
-    },
-  });
-  output.addAudioTrack(audioSource);
-
-  const videoSource = videoCodec
-    ? new EncodedVideoPacketSource(videoCodec)
-    : null;
-  if (videoSource) {
-    output.addVideoTrack(videoSource, { rotation });
-  }
-
-  try {
-    await output.start();
-
-    const partDuration = Math.max(0.001, part.end - part.start);
-    let lastAudioEnd = part.start;
-    let lastPct = -1;
-    const audioSink = new AudioSampleSink(audioTrack);
-    let blocksSeen = 0;
-    for await (const sample of audioSink.samples(part.start, part.end)) {
-      lastAudioEnd = Math.max(
-        lastAudioEnd,
-        sample.timestamp + sample.duration,
-      );
-      await audioSource.add(sample);
-      sample.close();
-      blocksSeen += 1;
-      // Let the page paint and process input between decode blocks. Without
-      // this the main thread can starve for minutes and the UI appears hung.
-      if (blocksSeen % 32 === 0) await yieldToUi();
-
-      const pct = Math.min(
-        95,
-        Math.floor(((lastAudioEnd - part.start) / partDuration) * 95),
-      );
-      if (pct !== lastPct) {
-        lastPct = pct;
-        onProgress(pct / 100);
-      }
-    }
-    audioSource.close();
-
-    if (videoSource && videoTrack) {
-      const sink = new EncodedPacketSink(videoTrack);
-      const startPacket =
-        part.start <= 0.001
-          ? await sink.getFirstKeyPacket({ verifyKeyPackets: true })
-          : await sink.getKeyPacket(part.start, { verifyKeyPackets: true });
-      if (!startPacket) {
-        throw new Error("no video keyframe at part start");
-      }
-
-      let endPacket: EncodedPacket | undefined;
-      if (part.end < totalDuration - 0.5) {
-        const key = await sink.getKeyPacket(part.end, {
-          verifyKeyPackets: true,
-        });
-        if (key && key.sequenceNumber > startPacket.sequenceNumber) {
-          endPacket = key;
-        }
-      }
-
-      let firstVideoPacket = true;
-      let packetsSeen = 0;
-      for await (const packet of sink.packets(startPacket, endPacket)) {
-        const shifted = new EncodedPacket(
-          packet.data,
-          packet.type,
-          packet.timestamp - part.start,
-          packet.duration,
-          packet.sequenceNumber,
-          packet.byteLength,
-          packet.sideData,
-        );
-        await videoSource.add(
-          shifted,
-          firstVideoPacket && decoderConfig ? { decoderConfig } : undefined,
-        );
-        firstVideoPacket = false;
-        packetsSeen += 1;
-        if (packetsSeen % 64 === 0) await yieldToUi();
-      }
-      videoSource.close();
-    }
-
-    await output.finalize();
-    onProgress(1);
-    return {
-      duration: Math.max(0.001, lastAudioEnd - part.start),
-    };
-  } catch (error) {
-    try {
-      await output.cancel();
-    } catch {
-      /* already torn down */
-    }
-    throw error;
-  }
-}
-
 export default function AudioAdjusterTool() {
   const jobsRef = useRef<Job[]>([]);
   const outputUrlsRef = useRef<Set<string>>(new Set());
@@ -840,6 +631,9 @@ export default function AudioAdjusterTool() {
   const formatRef = useRef<OutputFormat>("aac");
   const keepVideoRef = useRef(true);
   const partMinutesRef = useRef<number>(loadPartMinutes());
+  // Once the worker path fails during setup, keep this mount on the in-page
+  // path instead of retrying a broken worker for every part.
+  const workerPathUnavailableRef = useRef(false);
 
   const [jobs, setJobsState] = useState<Job[]>([]);
   const [gain, setGain] = useState(1);
@@ -1291,6 +1085,9 @@ export default function AudioAdjusterTool() {
           parts.length === 1 ? "" : "s"
         }${videoCodec ? " (video split at keyframes)" : ""}`,
       );
+      // Finish the once-per-page-load OPFS wipe before a worker opens a part
+      // file there, so a slow mount-time wipe can never delete a live part.
+      await initPartsStorage();
 
       patch(job.id, {
         status: "encoding",
@@ -1321,66 +1118,64 @@ export default function AudioAdjusterTool() {
 
         const extension = videoCodec ? "mp4" : "m4a";
         const partSpec = { index, extension };
-        // Stream into the device file when OPFS works; only fall back to a RAM
-        // buffer (and then optionally to an in-memory object URL) when it does
-        // not, so the finish-per-part path never changes in a broken browser.
-        const storedWriter = await openStoredPartWriter(job.id, partSpec);
-        const bufferTarget = storedWriter ? null : new BufferTarget();
+        const reportProgress = (fraction: number) => {
+          const now = performance.now();
+          if (now - lastProgressAt > 250 || fraction >= 1) {
+            lastProgressAt = now;
+            patch(job.id, {
+              progress: Math.min(0.999, (index + fraction) / parts.length),
+            });
+          }
+        };
 
-        let encoded: AacPartResult;
-        try {
-          encoded = await encodeAacPart({
-            audioTrack,
-            videoTrack: videoCodec ? videoTrack : null,
-            videoCodec,
-            decoderConfig,
-            rotation,
-            part,
-            totalDuration: duration,
-            gain: appliedGain,
-            channels,
-            sampleRate,
-            sourceChannels,
-            sourceRate,
-            bitrate,
-            target: storedWriter?.target ?? bufferTarget!,
-            onProgress: (fraction) => {
-              const now = performance.now();
-              if (
-                now - lastProgressAt > 250 ||
-                fraction >= 1
-              ) {
-                lastProgressAt = now;
-                patch(job.id, {
-                  progress: Math.min(
-                    0.999,
-                    (index + fraction) / parts.length,
-                  ),
-                });
-              }
-            },
-          });
-        } catch (error) {
-          if (storedWriter) await storedWriter.abort();
-          throw error;
-        }
-
-        lastAudioEnd = part.start + encoded.duration;
-        let size: number;
-        let stored: boolean;
-        let url: string | null = null;
-        if (storedWriter) {
-          size = await storedWriter.finish();
-          stored = true;
-        } else {
+        // Normally one part = one short-lived worker: it streams straight into
+        // an OPFS file via a sync access handle and is terminated once the part
+        // is committed, releasing its muxer and WebCodecs memory. If a browser
+        // cannot run that path, encode in the page as before (streamed OPFS
+        // write when supported, otherwise a RAM buffer / object URL).
+        const encodeInPage = async (): Promise<PartOutcome> => {
+          const storedWriter = await openStoredPartWriter(job.id, partSpec);
+          const bufferTarget = storedWriter ? null : new BufferTarget();
+          let encoded: { duration: number };
+          try {
+            encoded = await encodeAacPart({
+              audioTrack,
+              videoTrack: videoCodec ? videoTrack : null,
+              videoCodec,
+              decoderConfig,
+              rotation,
+              part,
+              totalDuration: duration,
+              gain: appliedGain,
+              channels,
+              sampleRate,
+              sourceChannels,
+              sourceRate,
+              bitrate,
+              target: storedWriter?.target ?? bufferTarget!,
+              onProgress: reportProgress,
+            });
+          } catch (error) {
+            if (storedWriter) await storedWriter.abort();
+            throw error;
+          }
+          if (storedWriter) {
+            return {
+              duration: encoded.duration,
+              size: await storedWriter.finish(),
+              stored: true,
+              url: null,
+            };
+          }
           const bytes = bufferTarget!.buffer;
           if (!bytes) throw new Error("muxer produced no output");
-          size = bytes.byteLength;
-          stored = await storePartOnDevice(
+          const size = bytes.byteLength;
+          const stored = await storePartOnDevice(
             job.id,
             partSpec,
             new Uint8Array(bytes),
           );
+          let url: string | null = null;
           if (!stored) {
             // No device storage: fall back to the old in-memory object URL.
             const blob = new Blob([bytes], {
@@ -1390,7 +1185,57 @@ export default function AudioAdjusterTool() {
             outputUrlsRef.current.add(url);
             createdUrls.push(url);
           }
+          return { duration: encoded.duration, size, stored, url };
+        };
+
+        const partStartedAt = performance.now();
+        let outcome: PartOutcome | null = null;
+        let usedWorker = false;
+        if (!workerPathUnavailableRef.current) {
+          try {
+            const workerResult = await encodeAacPartInWorker(
+              {
+                file: job.file,
+                jobId: job.id,
+                sessionId: PARTS_SESSION_ID,
+                part,
+                partIndex: index,
+                extension,
+                totalDuration: duration,
+                gain: appliedGain,
+                channels,
+                sampleRate,
+                sourceChannels,
+                sourceRate,
+                bitrate,
+                videoCodec,
+                decoderConfig,
+                rotation,
+              },
+              reportProgress,
+            );
+            outcome = {
+              duration: workerResult.duration,
+              size: workerResult.size,
+              stored: true,
+              url: null,
+            };
+            usedWorker = true;
+          } catch (error) {
+            if (error instanceof AacWorkerError && error.stage === "setup") {
+              workerPathUnavailableRef.current = true;
+              log(
+                `${job.file.name}: background encoder unavailable (${error.message}) — encoding in the page instead`,
+              );
+            } else {
+              throw error;
+            }
+          }
         }
+        if (!outcome) outcome = await encodeInPage();
+
+        const { duration: partDuration, size, stored, url } = outcome;
+        lastAudioEnd = Math.max(lastAudioEnd, part.start + partDuration);
         if (stored) {
           storedBytes += size;
           storedCount += 1;
@@ -1399,16 +1244,23 @@ export default function AudioAdjusterTool() {
           url,
           stored,
           size,
-          duration: encoded.duration,
+          duration: partDuration,
           extension,
           keptVideo: Boolean(videoCodec),
           index,
           count: parts.length,
         });
+        if (usedWorker && index === 0) {
+          log(
+            `${job.file.name}: background encoder active — one fresh worker per part`,
+          );
+        }
         log(
           `${job.file.name}: part ${index + 1}/${parts.length} — ${bytesToMb(
             size,
-          )}${stored ? " (saved on device)" : " (kept in memory)"}`,
+          )}${stored ? " (saved on device)" : " (kept in memory)"} in ${Math.round(
+            performance.now() - partStartedAt,
+          )}ms`,
         );
 
         // Let the page paint and give the browser's allocator a chance to
@@ -1876,12 +1728,14 @@ export default function AudioAdjusterTool() {
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
-            part length is adjustable above; each finished part is muxed
-            straight into device storage (OPFS) in small chunks, then read back
-            one at a time for preview or download — no finished part is ever
-            held whole in RAM, so a multi-hour export does not grow with the
-            number of parts. The limit below applies only to whole-file decoding —
-            MP3 and the automatic fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
+            part length is adjustable above; each finished part is encoded in a
+            fresh short-lived background worker that muxes straight into device
+            storage (OPFS) in small chunks, then the worker exits before the
+            next part. Parts are read back one at a time for preview or
+            download — no finished part is ever held whole in RAM, and the
+            encoder's working memory is released between parts. The limit below
+            applies only to whole-file decoding — MP3 and the automatic
+            fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
             size is duration × channels; a 5.1 file uses ~3× the memory of stereo
             at the same length. That whole-file limit exists because a 28:00

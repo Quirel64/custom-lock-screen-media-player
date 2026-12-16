@@ -212,19 +212,23 @@ export default function App() {
                 or main-engine code is involved.
               </p>
               <p className="mb-3 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-100">
-                <strong>Device results (2026-12-14):</strong> a 28:00 video file
+                <strong>Device results (2026-12-16):</strong> a 28:00 video file
                 exported as one part in ~26 s with 150% gain and the original
-                video. A 5.5 h video file completed as six parts (344.4 MB) in
-                309 s with almost no lag — but only on the first run after a page
-                load; a second run in the same session lagged from part 2 and
-                crashed on part 4. Two causes: every finished part was briefly
-                muxed into a RAM buffer (60–90 MB plus a copy for the file write),
-                and the previous run's preview &lt;video&gt; stayed mounted with its
-                decoder and read-ahead alive. Parts now stream to OPFS in 4 MB
-                chunks and a new run drops the old preview, so per-part memory no
-                longer grows. The whole-file decoded-size guard still applies only
-                to MP3 and the fallback: a 28:00 stereo file needs ~565 MB of PCM,
-                past what the iPhone decoder can hold at once.
+                video. A 5.5 h video file completed as six parts (344.4 MB) on
+                the first run after a page load, but a second run in the same
+                session still crashed on part 4 even after streaming parts to
+                OPFS and dropping the old preview. The page itself stays small
+                between parts; what accumulates is the encoder's memory: the
+                muxer keeps every sample's metadata for the whole part, and
+                WebCodecs decoders/encoders hold native memory that iOS was
+                slow to reclaim. Each part now runs in a fresh short-lived
+                background worker that writes its OPFS file directly, and the
+                worker is terminated as soon as the part is committed, so that
+                memory goes back to the OS between parts. Repeated runs in one
+                Chromium session are flat; the iPhone re-test is next. The
+                whole-file decoded-size guard still applies only to MP3 and the
+                fallback: a 28:00 stereo file needs ~565 MB of PCM, past what
+                the iPhone decoder can hold at once.
               </p>
               <p className="text-xs text-amber-200/80">
                 Keep the app in the foreground while processing. The Screen Wake
