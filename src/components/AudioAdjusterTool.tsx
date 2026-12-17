@@ -1211,6 +1211,7 @@ export default function AudioAdjusterTool() {
                 videoCodec,
                 decoderConfig,
                 rotation,
+                finalPart: index === parts.length - 1,
               },
               reportProgress,
             );
@@ -1252,7 +1253,7 @@ export default function AudioAdjusterTool() {
         });
         if (usedWorker && index === 0) {
           log(
-            `${job.file.name}: background encoder active — one fresh worker per part`,
+            `${job.file.name}: background encoder active — one persistent worker, reused across parts and runs`,
           );
         }
         log(
@@ -1728,12 +1729,13 @@ export default function AudioAdjusterTool() {
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
-            part length is adjustable above; each finished part is encoded in a
-            fresh short-lived background worker that muxes straight into device
-            storage (OPFS) in small chunks, then the worker exits before the
-            next part. Parts are read back one at a time for preview or
-            download — no finished part is ever held whole in RAM, and the
-            encoder's working memory is released between parts. The limit below
+            part length is adjustable above; parts are encoded by one
+            long-lived background worker that muxes straight into device
+            storage (OPFS) in small chunks, reusing its heap and the file's
+            index across parts and runs instead of spawning a new worker each
+            time. Parts are read back one at a time for preview or download
+            — no finished part is ever held whole in RAM, and the encoder's
+            working memory is released between runs. The limit below
             applies only to whole-file decoding — MP3 and the automatic
             fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded

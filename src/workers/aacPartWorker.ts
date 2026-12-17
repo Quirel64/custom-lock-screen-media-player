@@ -3,6 +3,8 @@ import {
   BlobSource,
   Input,
   StreamTarget,
+  type InputAudioTrack,
+  type InputVideoTrack,
   type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
@@ -13,13 +15,19 @@ import {
 } from "../lib/aacEncode";
 
 /**
- * One AAC part is encoded in a fresh dedicated worker and the worker is
- * terminated as soon as the part is committed. Mediabunny's muxer keeps every
- * sample object of a file in memory until it is finalized, and WebCodecs
- * decoders/encoders hold native state; neither was reliably reclaimed between
- * parts/runs on iOS, so a second 5.5 h run in the same page session ran out of
- * memory during part 4. A dedicated worker that dies after each part returns
- * all of that to the OS no matter when the page's GC would have run.
+ * All AAC parts are encoded by one long-lived dedicated worker. It is created
+ * lazily on the first part and kept alive for the rest of the page session, so
+ * a multi-part export never creates and destroys a worker per part. On iOS,
+ * repeatedly spinning up and terminating workers that touch WebCodecs and
+ * large OPFS files made memory ratchet up across parts and runs even though the
+ * workers had been terminated; reusing a single worker keeps its heap in one
+ * place where the GC can recycle it.
+ *
+ * The worker also remembers the opened Input (the parsed sample tables of a
+ * multi-hour file are tens of MB) across the parts of the same job, so the
+ * whole-file index is built once per run instead of once per part. It is
+ * released after the last part or after any failure, while the worker itself
+ * stays alive for the next run.
  *
  * The worker also owns the OPFS file through createSyncAccessHandle(), so the
  * main thread never holds a writable stream or part-sized buffer.
@@ -48,6 +56,8 @@ export interface AacPartWorkerRequest {
   videoCodec: VideoCodec | null;
   decoderConfig: VideoDecoderConfig | null;
   rotation: 0 | 90 | 180 | 270;
+  /** True for the last part of a job: release the cached Input afterwards. */
+  finalPart: boolean;
 }
 
 export type AacPartWorkerResponse =
@@ -79,13 +89,77 @@ const post = (message: AacPartWorkerResponse) => scope.postMessage(message);
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+interface CachedInput {
+  jobId: string;
+  videoCodec: VideoCodec | null;
+  input: Input;
+  audioTrack: InputAudioTrack;
+  videoTrack: InputVideoTrack | null;
+}
+
+let cachedInput: CachedInput | null = null;
+
+function releaseCachedInput(): void {
+  const current = cachedInput;
+  cachedInput = null;
+  if (!current) return;
+  try {
+    current.input.dispose();
+  } catch {
+    /* already disposed */
+  }
+}
+
+async function openCachedInput(
+  request: AacPartWorkerRequest,
+): Promise<CachedInput> {
+  if (
+    cachedInput &&
+    cachedInput.jobId === request.jobId &&
+    cachedInput.videoCodec === request.videoCodec
+  ) {
+    return cachedInput;
+  }
+  releaseCachedInput();
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(request.file),
+  });
+  try {
+    if (!(await input.canRead())) throw new Error("unsupported container");
+    const audioTrack = await input.getPrimaryAudioTrack();
+    if (!audioTrack) throw new Error("no audio track");
+    const videoTrack = request.videoCodec
+      ? await input.getPrimaryVideoTrack()
+      : null;
+    if (request.videoCodec && !videoTrack) {
+      throw new Error("video track is missing from the worker's input");
+    }
+    const opened: CachedInput = {
+      jobId: request.jobId,
+      videoCodec: request.videoCodec,
+      input,
+      audioTrack,
+      videoTrack,
+    };
+    cachedInput = opened;
+    return opened;
+  } catch (error) {
+    try {
+      input.dispose();
+    } catch {
+      /* already disposed */
+    }
+    throw error;
+  }
+}
+
 async function run(request: AacPartWorkerRequest): Promise<void> {
   const fileName = partFileName({
     index: request.partIndex,
     extension: request.extension,
   });
   let stage: "setup" | "encode" = "setup";
-  let input: Input | null = null;
   let dir: FileSystemDirectoryHandle | null = null;
   let access: SyncAccessHandle | null = null;
   let maxSize = 0;
@@ -159,25 +233,15 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
       { chunked: true, chunkSize: WRITE_CHUNK_SIZE },
     );
 
-    input = new Input({
-      formats: ALL_FORMATS,
-      source: new BlobSource(request.file),
-    });
-    if (!(await input.canRead())) throw new Error("unsupported container");
-    const audioTrack = await input.getPrimaryAudioTrack();
-    if (!audioTrack) throw new Error("no audio track");
-    const videoTrack = request.videoCodec
-      ? await input.getPrimaryVideoTrack()
-      : null;
-    if (request.videoCodec && !videoTrack) {
-      throw new Error("video track is missing from the worker's input");
-    }
+    // Reuse the parsed input across parts of the same job so the multi-hour
+    // file's sample tables are allocated once per run, not once per part.
+    const opened = await openCachedInput(request);
 
     stage = "encode";
     let lastProgressAt = 0;
     const result = await encodeAacPart({
-      audioTrack,
-      videoTrack,
+      audioTrack: opened.audioTrack,
+      videoTrack: opened.videoTrack,
       videoCodec: request.videoCodec,
       decoderConfig: request.decoderConfig,
       rotation: request.rotation,
@@ -199,18 +263,15 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
       },
     });
 
-    input.dispose();
-    input = null;
     // output.finalize() closes the stream target, whose close() commits the
     // sync handle. Only an unexpected broken stream leaves it open here.
     closeAccess();
+    if (request.finalPart) releaseCachedInput();
     post({ type: "done", duration: result.duration, size: maxSize });
   } catch (error) {
-    try {
-      input?.dispose();
-    } catch {
-      /* already disposed */
-    }
+    // Drop the cached input on any failure: the next job/run reopens it fresh
+    // instead of continuing with possibly bad decoder state.
+    releaseCachedInput();
     try {
       closeAccess();
     } catch {
