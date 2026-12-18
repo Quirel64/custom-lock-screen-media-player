@@ -8,11 +8,8 @@ import {
   type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
-import {
-  encodeAacPart,
-  partFileName,
-  type PlannedPart,
-} from "../lib/aacEncode";
+import { encodeAacPart, type PlannedPart } from "../lib/aacEncode";
+import { IndexedPartWriter, PARTS_CHUNK_BYTES } from "../lib/partStore";
 
 /**
  * All AAC parts of one run are encoded by one dedicated worker. It is created
@@ -28,14 +25,11 @@ import {
  * whole-file index is built once per run instead of once per part. It is
  * released after the last part or after any failure.
  *
- * The worker also owns the OPFS file through createSyncAccessHandle(), so the
- * main thread never holds a writable stream or part-sized buffer.
+ * Parts are streamed straight into IndexedDB in 4 MB chunks (see partStore),
+ * so the main thread never holds a part-sized buffer. OPFS was used before,
+ * but WebKit did not release OPFS disk space after the session wipe, so parts
+ * are kept in IndexedDB like the main media player's files.
  */
-
-const PARTS_ROOT = "audio-adjuster-parts";
-// 4 MB chunks: memory stays bounded to a few chunks while OPFS is not hit with
-// tiny writes (the same chunk size the main-thread StreamTarget used).
-const WRITE_CHUNK_SIZE = 4 * 1024 * 1024;
 
 export interface AacPartWorkerRequest {
   type: "start";
@@ -71,8 +65,8 @@ export type AacPartWorkerResponse =
   | { type: "error"; stage: "setup" | "encode"; message: string };
 
 /**
- * `performance.memory` is non-standard but WebKit exposes it on iOS, which is
- * the only way to see how much JS heap the encoder worker is holding.
+ * `performance.memory` is non-standard. Some WebKit/Chromium builds expose it
+ * (iOS Safari currently does not), in which case the part log shows the heap.
  */
 function heapSnapshot(): { heapUsed?: number; heapLimit?: number } {
   const memory = (
@@ -85,18 +79,6 @@ function heapSnapshot(): { heapUsed?: number; heapLimit?: number } {
     heapUsed: memory.usedJSHeapSize,
     heapLimit: memory.jsHeapSizeLimit,
   };
-}
-
-/** OPFS sync access handles are not in the bundled DOM typings yet. */
-interface SyncAccessHandle {
-  write(buffer: BufferSource, options?: { at?: number }): number;
-  truncate(newSize: number): void;
-  flush(): void;
-  close(): void;
-}
-
-interface SyncCapableFileHandle extends FileSystemFileHandle {
-  createSyncAccessHandle?: () => Promise<SyncAccessHandle>;
 }
 
 interface WorkerScope {
@@ -177,27 +159,12 @@ async function openCachedInput(
 }
 
 async function run(request: AacPartWorkerRequest): Promise<void> {
-  const fileName = partFileName({
-    index: request.partIndex,
-    extension: request.extension,
-  });
   let stage: "setup" | "encode" = "setup";
-  let dir: FileSystemDirectoryHandle | null = null;
-  let access: SyncAccessHandle | null = null;
-  let maxSize = 0;
-
-  const closeAccess = () => {
-    const handle = access;
-    access = null;
-    if (handle) {
-      try {
-        handle.truncate(maxSize);
-        handle.flush();
-      } finally {
-        handle.close();
-      }
-    }
-  };
+  const writer = new IndexedPartWriter(
+    request.sessionId,
+    request.jobId,
+    request.partIndex,
+  );
 
   try {
     if (
@@ -206,53 +173,17 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
     ) {
       throw new Error("WebCodecs audio codecs are unavailable in workers");
     }
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.storage ||
-      typeof navigator.storage.getDirectory !== "function"
-    ) {
-      throw new Error("OPFS is unavailable in workers");
+    if (typeof indexedDB === "undefined") {
+      throw new Error("IndexedDB is unavailable in workers");
     }
-    const root = await navigator.storage.getDirectory();
-    const parts = await root.getDirectoryHandle(PARTS_ROOT, { create: true });
-    const session = await parts.getDirectoryHandle(request.sessionId, {
-      create: true,
-    });
-    dir = await session.getDirectoryHandle(request.jobId, { create: true });
-    const fileHandle = (await dir.getFileHandle(fileName, {
-      create: true,
-    })) as SyncCapableFileHandle;
-    if (typeof fileHandle.createSyncAccessHandle !== "function") {
-      throw new Error("OPFS sync access handles are unavailable");
-    }
-    access = await fileHandle.createSyncAccessHandle();
 
     const target = new StreamTarget(
       new WritableStream<StreamTargetChunk>({
-        write: (chunk) => {
-          const handle = access;
-          if (!handle) throw new Error("OPFS part writer is already closed");
-          const data = chunk.data as BufferSource;
-          const written = handle.write(data, { at: chunk.position });
-          if (written !== chunk.data.byteLength) {
-            throw new Error("short write to the device file");
-          }
-          maxSize = Math.max(maxSize, chunk.position + chunk.data.byteLength);
-        },
-        close: () => {
-          closeAccess();
-        },
-        abort: () => {
-          const handle = access;
-          access = null;
-          try {
-            handle?.close();
-          } catch {
-            /* stream already failed */
-          }
-        },
+        write: (chunk) =>
+          writer.write(chunk.position, chunk.data as Uint8Array),
+        abort: () => writer.abort(),
       }),
-      { chunked: true, chunkSize: WRITE_CHUNK_SIZE },
+      { chunked: true, chunkSize: PARTS_CHUNK_BYTES },
     );
 
     // Reuse the parsed input across parts of the same job so the multi-hour
@@ -285,32 +216,22 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
       },
     });
 
-    // output.finalize() closes the stream target, whose close() commits the
-    // sync handle. Only an unexpected broken stream leaves it open here.
-    closeAccess();
+    // output.finalize() already closed the stream target; finish() closes the
+    // database handle and reports the committed byte length.
+    const size = await writer.finish();
     if (request.finalPart) releaseCachedInput();
     post({
       type: "done",
       duration: result.duration,
-      size: maxSize,
+      size,
       ...heapSnapshot(),
     });
   } catch (error) {
-    // Drop the cached input on any failure: the next job/run reopens it fresh
-    // instead of continuing with possibly bad decoder state.
+    // Drop the cached input on any failure: the next run reopens it fresh
+    // instead of continuing with possibly bad decoder state. Remove any
+    // chunks this part already committed so no partial part is left behind.
     releaseCachedInput();
-    try {
-      closeAccess();
-    } catch {
-      /* handle may already be closed */
-    }
-    if (dir) {
-      try {
-        await dir.removeEntry(fileName);
-      } catch {
-        /* no partial file left, or it cannot be removed */
-      }
-    }
+    await writer.abort();
     post({ type: "error", stage, message: errorText(error) });
   }
 }

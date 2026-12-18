@@ -65,14 +65,15 @@ function discardWorker(stage: WorkerFailureStage, message: string): void {
  * the next run starts from a clean worker process instead of inheriting the
  * previous run's retained demuxer index, muxer metadata and codec state.
  */
-export function releaseAacWorker(): void {
+export function releaseAacWorker(): boolean {
   const worker = sharedWorker;
   sharedWorker = null;
-  if (!worker) return;
+  if (!worker) return false;
   worker.onmessage = null;
   worker.onerror = null;
   worker.onmessageerror = null;
   worker.terminate();
+  return true;
 }
 
 function handleWorkerMessage(event: MessageEvent<AacPartWorkerResponse>) {

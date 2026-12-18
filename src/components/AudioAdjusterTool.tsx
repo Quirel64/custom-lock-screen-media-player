@@ -14,6 +14,14 @@ import {
 } from "mediabunny";
 import { encodeAacPart, partFileName, type PlannedPart } from "../lib/aacEncode";
 import {
+  IndexedPartWriter,
+  PARTS_CHUNK_BYTES,
+  deleteJobChunks,
+  openPartsDb,
+  readPartBlob,
+  wipePartsDb,
+} from "../lib/partStore";
+import {
   AacWorkerError,
   encodeAacPartInWorker,
   releaseAacWorker,
@@ -53,11 +61,11 @@ import {
  * decoded-PCM ceiling.
  *
  * Part streaming (2026-12-14): parts were still muxed into a BufferTarget, so
- * each one briefly held 60-90 MB (plus a copy for the OPFS write) and the tab
- * crashed on repeated 5.5 h runs. Parts now go through a StreamTarget into the
- * OPFS file in 4 MB chunks with fastStart disabled, so memory stays flat per
- * part. The previous run's preview element is also torn down before a new run,
- * because a mounted <video> keeps a decoder and read-ahead alive.
+ * each one briefly held 60-90 MB (plus a copy for the storage write) and the
+ * tab crashed on repeated 5.5 h runs. Parts now go through a StreamTarget into
+ * device storage in 4 MB chunks with fastStart disabled, so memory stays flat
+ * per part. The previous run's preview element is also torn down before a new
+ * run, because a mounted <video> keeps a decoder and read-ahead alive.
  *
  * Per-run worker (2026-12-18): a worker per part re-parsed the multi-hour
  * input for every part; one worker kept for the whole page session carried its
@@ -65,7 +73,15 @@ import {
  * all parts of a run and terminated when the queue finishes. The page also
  * drops its own parsed index before the part loop (reopening it lazily only
  * for the in-page fallback), and per-part logs include the reported JS heap
- * (`performance.memory` on WebKit/Chromium) plus the device storage estimate.
+ * (`performance.memory`; not exposed by iOS Safari) plus the storage estimate.
+ *
+ * IndexedDB parts + persistent log (2026-12-18): parts moved from OPFS to
+ * IndexedDB chunks (see partStore.ts) because iPhone never released OPFS disk
+ * space after the session wipe (Safari "Documents & Data" stayed inflated until
+ * reinstall), whereas IndexedDB space is released when its database is
+ * deleted, like the main media player's files. The tool log is mirrored to
+ * sessionStorage and restored after a reload, so the lines before a crash
+ * reload remain visible.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -76,7 +92,42 @@ const LIMIT_STORAGE_KEY = "audio-adjuster-max-decoded-mb";
 const AAC_KBPS = 192;
 const MP3_KBPS = 192;
 const MAX_LOGS = 400;
+const LOG_SESSION_KEY = "audio-adjuster-log-v1";
+const LOG_RELOAD_MARKER = "— restored log from before the page reloaded —";
 const PART_MINUTES_KEY = "audio-adjuster-part-minutes";
+
+/**
+ * The tool log is mirrored to sessionStorage on every line so that the lines
+ * written just before a crash reload (iOS Safari reloads the page when the
+ * WebContent process dies) are still on screen afterwards. sessionStorage is
+ * per-tab and survives reloads but not a new tab or browser restart.
+ */
+function loadPersistedLogs(): string[] {
+  try {
+    const raw = window.sessionStorage.getItem(LOG_SESSION_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const lines = parsed
+      .filter(
+        (line): line is string =>
+          typeof line === "string" && line !== LOG_RELOAD_MARKER,
+      )
+      .slice(-(MAX_LOGS - 1));
+    if (lines.length === 0) return [];
+    return [...lines, LOG_RELOAD_MARKER];
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedLogs(lines: string[]): void {
+  try {
+    window.sessionStorage.setItem(LOG_SESSION_KEY, JSON.stringify(lines));
+  } catch {
+    /* sessionStorage may be unavailable */
+  }
+}
 const DEFAULT_PART_MINUTES = 60;
 // Output parts are a memory guard for the compressed result, not the decoder.
 // Audio is streamed in small blocks, so decoding memory stays flat regardless
@@ -233,7 +284,6 @@ function loadPartMinutes(): number {
   return DEFAULT_PART_MINUTES;
 }
 
-const PARTS_ROOT = "audio-adjuster-parts";
 // A new page load starts a new session. Switching tabs inside the app does not
 // reload the page, so it does not wipe the parts; a refresh does, which is what
 // we want because the download links only live for the page session.
@@ -243,57 +293,17 @@ const PARTS_SESSION_ID = `${Date.now().toString(36)}-${Math.random()
 
 let partsStorageReady: Promise<boolean> | null = null;
 
-function getOpfsManager(): StorageManager | null {
-  if (typeof navigator === "undefined") return null;
-  const manager = navigator.storage;
-  if (!manager || typeof manager.getDirectory !== "function") return null;
-  return manager;
-}
-
 /**
- * Finished parts are written to the origin private file system instead of
- * being kept alive as object URLs. On iPhone the tab crashed once the finished
- * parts added up to a few hundred MB of retained memory; on disk they are
- * effectively free. The store is wiped on the first mount after a page load.
+ * Finished parts live in IndexedDB (see partStore.ts) instead of being kept
+ * alive as object URLs or written to OPFS. IndexedDB is what the main media
+ * player uses for its file blobs: unlike OPFS on iPhone, deleting its database
+ * actually returns the disk space. The first mount of a page load deletes the
+ * whole parts database, wiping the previous session.
  */
 function initPartsStorage(): Promise<boolean> {
   if (partsStorageReady) return partsStorageReady;
-  partsStorageReady = (async () => {
-    try {
-      const manager = getOpfsManager();
-      if (!manager) return false;
-      const root = await manager.getDirectory();
-      try {
-        await root.removeEntry(PARTS_ROOT, { recursive: true });
-      } catch {
-        /* no previous session — removeEntry throws when it is absent */
-      }
-      await root.getDirectoryHandle(PARTS_ROOT, { create: true });
-      return true;
-    } catch {
-      return false;
-    }
-  })();
+  partsStorageReady = wipePartsDb().catch(() => false);
   return partsStorageReady;
-}
-
-async function getJobPartsDirectory(
-  jobId: string,
-  create: boolean,
-): Promise<FileSystemDirectoryHandle | null> {
-  if (!(await initPartsStorage())) return null;
-  try {
-    const manager = getOpfsManager();
-    if (!manager) return null;
-    const root = await manager.getDirectory();
-    const parts = await root.getDirectoryHandle(PARTS_ROOT);
-    const session = await parts.getDirectoryHandle(PARTS_SESSION_ID, {
-      create,
-    });
-    return await session.getDirectoryHandle(jobId, { create });
-  } catch {
-    return null;
-  }
 }
 
 async function storePartOnDevice(
@@ -301,15 +311,11 @@ async function storePartOnDevice(
   part: { index: number; extension: string },
   bytes: Uint8Array,
 ): Promise<boolean> {
-  const dir = await getJobPartsDirectory(jobId, true);
-  if (!dir) return false;
+  if (!(await initPartsStorage())) return false;
   try {
-    const handle = await dir.getFileHandle(partFileName(part), {
-      create: true,
-    });
-    const writable = await handle.createWritable();
-    await writable.write(bytes as BufferSource);
-    await writable.close();
+    const writer = new IndexedPartWriter(PARTS_SESSION_ID, jobId, part.index);
+    await writer.write(0, bytes);
+    await writer.finish();
     return true;
   } catch {
     return false;
@@ -318,112 +324,44 @@ async function storePartOnDevice(
 
 interface StoredPartWriter {
   target: StreamTarget;
-  /** Resolves once the file is committed, with its final byte length. */
+  /** Resolves once the part is committed, with its final byte length. */
   finish: () => Promise<number>;
   abort: () => Promise<void>;
 }
 
-let partsPositionalWrites: Promise<boolean> | null = null;
-
 /**
- * StreamTarget writes each chunk at an explicit byte offset. That is standard
- * FileSystemWritableFileStream behaviour, but a browser that only supports
- * plain sequential writes would fail halfway through a part. Probe it once and
- * fall back to the buffered path when it is missing.
- */
-function supportsPositionalOpfsWrites(): Promise<boolean> {
-  if (partsPositionalWrites) return partsPositionalWrites;
-  partsPositionalWrites = (async () => {
-    const probeJob = "position-probe";
-    const dir = await getJobPartsDirectory(probeJob, true);
-    if (!dir) return false;
-    try {
-      const handle = await dir.getFileHandle("probe.bin", { create: true });
-      const writer = (await handle.createWritable()).getWriter();
-      await writer.write({
-        type: "write",
-        position: 0,
-        data: new Uint8Array([1, 2, 3, 4]),
-      });
-      await writer.write({
-        type: "write",
-        position: 8,
-        data: new Uint8Array([5, 6, 7, 8]),
-      });
-      await writer.close();
-      const file = await (await dir.getFileHandle("probe.bin")).getFile();
-      if (file.size !== 12) return false;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      return bytes[0] === 1 && bytes[3] === 4 && bytes[8] === 5 && bytes[11] === 8;
-    } catch {
-      return false;
-    } finally {
-      void deleteStoredJob(probeJob);
-    }
-  })();
-  return partsPositionalWrites;
-}
-
-/**
- * Stream a part straight into an OPFS file instead of muxing it into a RAM
- * buffer first. The buffer target used to hold the whole finished part (60-90
- * MB per hour of video) and hand a second copy to the file write; on iPhone
- * that per-part spike is what pushed later runs in the same page session into
- * lag and crashes. With a stream target the muxer writes in small chunks, so
- * only a few MB are ever alive and the bytes never touch a JS ArrayBuffer.
+ * Stream a part straight into IndexedDB in 4 MB chunks instead of muxing it
+ * into a RAM buffer first. The buffer target used to hold the whole finished
+ * part (60-90 MB per hour of video) and hand a second copy to storage; on
+ * iPhone that per-part spike is what pushed later runs in the same page
+ * session into lag and crashes. With a stream target the muxer writes in small
+ * chunks, so only a few MB are ever alive.
  */
 async function openStoredPartWriter(
   jobId: string,
   part: { index: number; extension: string },
 ): Promise<StoredPartWriter | null> {
-  const dir = await getJobPartsDirectory(jobId, true);
-  if (!dir) return null;
-  if (!(await supportsPositionalOpfsWrites())) return null;
-  const name = partFileName(part);
-  let writer: WritableStreamDefaultWriter<FileSystemWriteChunkType>;
+  if (!(await initPartsStorage())) return null;
   try {
-    const handle = await dir.getFileHandle(name, { create: true });
-    writer = (await handle.createWritable()).getWriter();
+    const probe = await openPartsDb();
+    probe.close();
   } catch {
     return null;
   }
-  let closed = false;
+  const writer = new IndexedPartWriter(PARTS_SESSION_ID, jobId, part.index);
   const target = new StreamTarget(
     new WritableStream<StreamTargetChunk>({
-      write: (chunk) =>
-        writer.write({
-          type: "write",
-          position: chunk.position,
-          data: chunk.data,
-        }),
-      close: async () => {
-        closed = true;
-        await writer.close();
-      },
-      abort: async () => {
-        closed = true;
-        await writer.abort();
-      },
+      write: (chunk) => writer.write(chunk.position, chunk.data as Uint8Array),
+      abort: () => writer.abort(),
     }),
-    // Chunked writes keep the RAM ceiling at ~3 chunks while still writing
-    // large enough blocks that OPFS is not hammered with tiny writes.
-    { chunked: true, chunkSize: 4 * 1024 * 1024 },
+    { chunked: true, chunkSize: PARTS_CHUNK_BYTES },
   );
   return {
     target,
-    finish: async () => {
-      if (!closed) await writer.close();
-      const file = await (await dir.getFileHandle(name)).getFile();
-      return file.size;
-    },
+    finish: () => writer.finish(),
     abort: async () => {
       try {
-        if (!closed) await writer.abort();
-      } catch {
-        /* stream already torn down */
-      }
-      try {
-        await dir.removeEntry(name);
+        await writer.abort();
       } catch {
         /* nothing was stored */
       }
@@ -435,11 +373,11 @@ async function readStoredPart(
   jobId: string,
   part: { index: number; extension: string },
 ): Promise<File | null> {
-  const dir = await getJobPartsDirectory(jobId, false);
-  if (!dir) return null;
   try {
-    const handle = await dir.getFileHandle(partFileName(part));
-    return await handle.getFile();
+    const blob = await readPartBlob(PARTS_SESSION_ID, jobId, part.index);
+    if (!blob) return null;
+    const type = part.extension === "mp4" ? "video/mp4" : "audio/mp4";
+    return new File([blob], partFileName(part), { type });
   } catch {
     return null;
   }
@@ -448,14 +386,7 @@ async function readStoredPart(
 async function deleteStoredJob(jobId: string): Promise<void> {
   if (!(await initPartsStorage())) return;
   try {
-    const manager = getOpfsManager();
-    if (!manager) return;
-    const root = await manager.getDirectory();
-    const parts = await root.getDirectoryHandle(PARTS_ROOT);
-    const session = await parts.getDirectoryHandle(PARTS_SESSION_ID, {
-      create: false,
-    });
-    await session.removeEntry(jobId, { recursive: true });
+    await deleteJobChunks(PARTS_SESSION_ID, jobId);
   } catch {
     /* already gone */
   }
@@ -706,11 +637,20 @@ export default function AudioAdjusterTool() {
     typeof document !== "undefined" && document.visibilityState === "hidden",
   );
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [logs, setLogs] = useState<string[]>([]);
+  const [logs, setLogs] = useState<string[]>(() => loadPersistedLogs());
 
   const log = (message: string) => {
     const line = `[${new Date().toLocaleTimeString()}] ${message}`;
-    setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), line]);
+    setLogs((prev) => {
+      const next = [...prev.slice(-(MAX_LOGS - 1)), line];
+      savePersistedLogs(next);
+      return next;
+    });
+  };
+
+  const clearLogs = () => {
+    savePersistedLogs([]);
+    setLogs([]);
   };
 
   const commit = (next: Job[]) => {
@@ -1193,8 +1133,8 @@ export default function AudioAdjusterTool() {
       // sample tables before the part loop so only the worker holds an index;
       // the fallback reopens them if it is ever used.
       closePageTracks();
-      // Finish the once-per-page-load OPFS wipe before a worker opens a part
-      // file there, so a slow mount-time wipe can never delete a live part.
+      // Finish the once-per-page-load parts-database wipe before a worker
+      // writes a part, so a slow mount-time wipe can never delete a live part.
       await initPartsStorage();
 
       patch(job.id, {
@@ -1223,11 +1163,34 @@ export default function AudioAdjusterTool() {
             part.start,
           )}–${secondsToClock(part.end)})…`,
         });
+        // "Started" and milestone lines mean a crash reload leaves the exact
+        // progress reached (the tool log is persisted to sessionStorage).
+        const partStartLog = performance.now();
+        const partLabel = `${job.file.name}: part ${index + 1}/${parts.length}`;
+        log(
+          `${partLabel} started (${secondsToClock(
+            part.start,
+          )}–${secondsToClock(part.end)})`,
+        );
 
         const extension = videoCodec ? "mp4" : "m4a";
         const partSpec = { index, extension };
+        let lastLoggedPct = -1;
         const reportProgress = (fraction: number) => {
           const now = performance.now();
+          const pct = Math.floor(fraction * 100);
+          if (
+            fraction < 1 &&
+            pct >= 20 &&
+            (pct - lastLoggedPct >= 20 || (pct >= 95 && pct - lastLoggedPct >= 4))
+          ) {
+            lastLoggedPct = pct;
+            log(
+              `${partLabel} — ${pct}% after ${Math.round(
+                (now - partStartLog) / 1000,
+              )}s${heapLabel(readHeap())}`,
+            );
+          }
           if (now - lastProgressAt > 250 || fraction >= 1) {
             lastProgressAt = now;
             patch(job.id, {
@@ -1237,11 +1200,10 @@ export default function AudioAdjusterTool() {
         };
 
         // Normally the run's background worker encodes every part: it streams
-        // straight into an OPFS file via a sync access handle and the worker is
-        // terminated once the queue finishes, releasing its heap between runs.
-        // If a browser cannot run that path, encode in the page as before
-        // (streamed OPFS write when supported, otherwise a RAM buffer / object
-        // URL).
+        // straight into IndexedDB chunks and the worker is terminated once the
+        // queue finishes, releasing its heap between runs. If a browser cannot
+        // run that path, encode in the page as before (chunked IndexedDB write
+        // when supported, otherwise a RAM buffer / object URL).
         const encodeInPage = async (): Promise<PartOutcome> => {
           const pageTracks = await openPageTracks();
           const storedWriter = await openStoredPartWriter(job.id, partSpec);
@@ -1513,7 +1475,9 @@ export default function AudioAdjusterTool() {
     } finally {
       // End of run: drop the worker (and everything its heap retained for this
       // run's cached input index and muxer) before the next run can start.
-      releaseAacWorker();
+      if (releaseAacWorker()) {
+        log("background encoder worker terminated — heap released");
+      }
       await releaseWakeLock();
       setRunning(false);
       log("queue finished");
@@ -1873,12 +1837,13 @@ export default function AudioAdjusterTool() {
             and long files are written as parts instead of being skipped. The
             part length is adjustable above; parts are encoded by one
             background worker per run that muxes straight into device
-            storage (OPFS) in small chunks, reusing the file's index across
-            the parts of that run and terminating when the queue finishes.
-            Parts are read back one at a time for preview or download
-            — no finished part is ever held whole in RAM, and the encoder's
-            working memory is released between runs. Each part's log line
-            shows the JS heap where the browser reports it. The limit below
+            storage (IndexedDB, in small chunks that are deleted on a page
+            reload), reusing the file's index across the parts of that run
+            and terminating when the queue finishes. Parts are read back one
+            at a time for preview or download — no finished part is ever held
+            whole in RAM, and the encoder's working memory is released between
+            runs. The last part log line before a crash reload stays in the
+            log so you can copy it. The limit below
             applies only to whole-file decoding — MP3 and the automatic
             fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
@@ -1962,7 +1927,7 @@ export default function AudioAdjusterTool() {
           </p>
           {storageAvailable === false ? (
             <p className="mt-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100">
-              Device storage (OPFS) is unavailable in this browser. Finished
+              Device storage (IndexedDB) is unavailable in this browser. Finished
               parts stay in memory, so a long multi-part export can hit the
               iPhone tab limit. Try Safari/PWA, or export a shorter range.
             </p>
@@ -2319,7 +2284,7 @@ export default function AudioAdjusterTool() {
             </button>
             <button
               type="button"
-              onClick={() => setLogs([])}
+              onClick={() => clearLogs()}
               className="rounded-md px-2 py-1 text-xs text-white/50 transition hover:bg-white/10 hover:text-white"
             >
               Clear

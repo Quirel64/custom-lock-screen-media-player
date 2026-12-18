@@ -202,6 +202,17 @@ export async function encodeAacPart(params: {
         );
         firstVideoPacket = false;
         packetsSeen += 1;
+        // Report the video-copy phase as the last ~4% of the part so the
+        // progress log distinguishes audio decoding from video copying and
+        // the final moov write.
+        onProgress(
+          0.95 +
+            0.04 *
+              Math.min(
+                1,
+                Math.max(0, (packet.timestamp - part.start) / partDuration),
+              ),
+        );
         if (packetsSeen % 64 === 0) await yieldToUi();
       }
       videoSource.close();

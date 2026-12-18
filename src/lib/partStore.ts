@@ -1,0 +1,376 @@
+/**
+ * Device-storage store for finished export parts, shared by the page and the
+ * AAC worker.
+ *
+ * Parts used to be written to OPFS (createSyncAccessHandle in the worker). On
+ * iPhone, OPFS files written by this tool were never returned to Safari's
+ * "Documents & Data" even after the session wipe removed them — WebKit's OPFS
+ * deletion did not release the disk space until the whole browser was
+ * reinstalled. IndexedDB (which the main media player already uses for its
+ * file blobs) does release its space when the database is deleted, so parts
+ * are streamed there instead in bounded chunks.
+ *
+ * Each part is stored as ordered 4 MB chunks (Blobs) under the array key
+ * [sessionId, jobId, partIndex, chunkIndex]. The first mount of a page load
+ * deletes the whole database (`wipePartsDb`), which is what releases the
+ * previous session's disk space.
+ */
+
+export const PARTS_DB_NAME = "audio-adjuster-parts";
+
+/** Chunk size for StreamTarget, so a part is never held whole in memory. */
+export const PARTS_CHUNK_BYTES = 4 * 1024 * 1024;
+
+const CHUNKS_STORE = "chunks";
+const DB_VERSION = 1;
+
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () =>
+      reject(request.error ?? new Error("IndexedDB request failed"));
+  });
+}
+
+function transactionDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+export function openPartsDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB is unavailable"));
+      return;
+    }
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(PARTS_DB_NAME, DB_VERSION);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(CHUNKS_STORE)) {
+        db.createObjectStore(CHUNKS_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () =>
+      reject(request.error ?? new Error("could not open part storage"));
+    request.onblocked = () => reject(new Error("part storage is blocked"));
+  });
+}
+
+/**
+ * Delete the entire parts database (all sessions), then recreate an empty one
+ * with the schema. Returns false when IndexedDB is unavailable.
+ */
+export async function wipePartsDb(): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
+  await new Promise<void>((resolve) => {
+    try {
+      const request = indexedDB.deleteDatabase(PARTS_DB_NAME);
+      const done = () => resolve();
+      request.onsuccess = done;
+      request.onerror = done;
+      request.onblocked = done;
+    } catch {
+      resolve();
+    }
+  });
+  try {
+    const db = await openPartsDb();
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function partRange(
+  sessionId: string,
+  jobId: string,
+  partIndex: number,
+): IDBKeyRange {
+  return IDBKeyRange.bound(
+    [sessionId, jobId, partIndex],
+    [sessionId, jobId, partIndex, []],
+  );
+}
+
+function jobRange(sessionId: string, jobId: string): IDBKeyRange {
+  return IDBKeyRange.bound([sessionId, jobId], [sessionId, jobId, []]);
+}
+
+interface PendingChunk {
+  buffer: Uint8Array;
+  /** Merged, sorted byte ranges written so far (relative to chunk start). */
+  ranges: { start: number; end: number }[];
+}
+
+/**
+ * Streams one part into IndexedDB as fixed 4 MB chunks. Writes may arrive at
+ * any byte position and out of order (the MP4 muxer backfills boxes and
+ * interleaves tracks), so bytes are placed on a 4 MB grid and a grid chunk is
+ * committed only once it is completely filled (or at finish for the tail).
+ * At most a few grid chunks are buffered in RAM at a time; each committed
+ * chunk is a Blob written to IndexedDB's on-disk blob storage.
+ */
+export class IndexedPartWriter {
+  private db: IDBDatabase | null = null;
+  private pending = new Map<number, PendingChunk>();
+  private stored = new Set<number>();
+  private totalSize = 0;
+  private aborted = false;
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly jobId: string,
+    private readonly partIndex: number,
+  ) {}
+
+  get size(): number {
+    return this.totalSize;
+  }
+
+  async write(position: number, data: Uint8Array): Promise<void> {
+    if (this.aborted) throw new Error("part writer was aborted");
+    if (data.byteLength === 0) return;
+    if (!Number.isFinite(position) || position < 0) {
+      throw new Error("invalid write position");
+    }
+    this.totalSize = Math.max(this.totalSize, position + data.byteLength);
+
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const absolute = position + offset;
+      const chunkIndex = Math.floor(absolute / PARTS_CHUNK_BYTES);
+      const within = absolute - chunkIndex * PARTS_CHUNK_BYTES;
+      const take = Math.min(
+        PARTS_CHUNK_BYTES - within,
+        data.byteLength - offset,
+      );
+      let chunk = this.pending.get(chunkIndex);
+      if (!chunk) {
+        chunk = await this.loadOrCreateChunk(chunkIndex);
+        this.pending.set(chunkIndex, chunk);
+      }
+      chunk.buffer.set(data.subarray(offset, offset + take), within);
+      addRange(chunk.ranges, within, within + take);
+      offset += take;
+    }
+
+    // Commit any grid chunk that is now completely filled.
+    for (const [chunkIndex, chunk] of [...this.pending]) {
+      if (
+        chunk.ranges.length === 1 &&
+        chunk.ranges[0].start === 0 &&
+        chunk.ranges[0].end === PARTS_CHUNK_BYTES
+      ) {
+        this.pending.delete(chunkIndex);
+        await this.storeChunk(chunkIndex, chunk.buffer);
+      }
+    }
+  }
+
+  /** Flush the remaining (partial) chunks, close the database, return size. */
+  async finish(): Promise<number> {
+    if (this.totalSize > 0) {
+      const lastChunk = Math.floor((this.totalSize - 1) / PARTS_CHUNK_BYTES);
+      for (let chunkIndex = 0; chunkIndex <= lastChunk; chunkIndex += 1) {
+        const length = Math.min(
+          PARTS_CHUNK_BYTES,
+          this.totalSize - chunkIndex * PARTS_CHUNK_BYTES,
+        );
+        const chunk = this.pending.get(chunkIndex);
+        if (chunk) {
+          this.pending.delete(chunkIndex);
+          await this.storeChunk(chunkIndex, chunk.buffer.subarray(0, length));
+        } else if (!this.stored.has(chunkIndex)) {
+          // A grid chunk that was never written is a zero-filled hole.
+          await this.storeChunk(chunkIndex, new Uint8Array(length));
+        }
+      }
+    }
+    this.pending.clear();
+    this.closeDb();
+    return this.totalSize;
+  }
+
+  /** Remove every chunk of this part (failure or cancellation). */
+  async abort(): Promise<void> {
+    this.aborted = true;
+    this.pending.clear();
+    this.stored.clear();
+    this.closeDb();
+    try {
+      const db = await openPartsDb();
+      try {
+        await deleteChunks(
+          db,
+          partRange(this.sessionId, this.jobId, this.partIndex),
+        );
+      } finally {
+        db.close();
+      }
+    } catch {
+      /* nothing was stored or storage is gone */
+    }
+  }
+
+  /**
+   * A chunk that was already committed can still receive later writes: the MP4
+   * muxer writes the media data sequentially and backfills box headers at their
+   * earlier positions at the end. Reload the committed bytes so an overwrite
+   * merges with them instead of replacing the chunk with an almost-empty buffer.
+   */
+  private async loadOrCreateChunk(chunkIndex: number): Promise<PendingChunk> {
+    const buffer = new Uint8Array(PARTS_CHUNK_BYTES);
+    if (!this.stored.has(chunkIndex)) return { buffer, ranges: [] };
+    if (!this.db) this.db = await openPartsDb();
+    if (this.aborted) throw new Error("part writer was aborted");
+    const tx = this.db.transaction(CHUNKS_STORE, "readonly");
+    const existing = await requestResult<Blob | undefined>(
+      tx.objectStore(CHUNKS_STORE).get([
+        this.sessionId,
+        this.jobId,
+        this.partIndex,
+        chunkIndex,
+      ]),
+    );
+    if (!existing) {
+      this.stored.delete(chunkIndex);
+      return { buffer, ranges: [] };
+    }
+    const bytes = new Uint8Array(await existing.arrayBuffer());
+    const length = Math.min(bytes.byteLength, PARTS_CHUNK_BYTES);
+    buffer.set(bytes.subarray(0, length));
+    return { buffer, ranges: [{ start: 0, end: length }] };
+  }
+
+  private async storeChunk(
+    chunkIndex: number,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    const blob = new Blob([bytes as unknown as BlobPart], {
+      type: "application/octet-stream",
+    });
+    if (!this.db) this.db = await openPartsDb();
+    if (this.aborted) throw new Error("part writer was aborted");
+    const tx = this.db.transaction(CHUNKS_STORE, "readwrite");
+    tx.objectStore(CHUNKS_STORE).put(blob, [
+      this.sessionId,
+      this.jobId,
+      this.partIndex,
+      chunkIndex,
+    ]);
+    await transactionDone(tx);
+    this.stored.add(chunkIndex);
+  }
+
+  private closeDb(): void {
+    try {
+      this.db?.close();
+    } catch {
+      /* already closed */
+    }
+    this.db = null;
+  }
+}
+
+function addRange(
+  ranges: { start: number; end: number }[],
+  start: number,
+  end: number,
+): void {
+  // Merge the new range into the sorted, non-overlapping range list, absorbing
+  // any ranges it overlaps or touches (including ones that contain it).
+  const merged: { start: number; end: number }[] = [];
+  let nextStart = start;
+  let nextEnd = end;
+  let inserted = false;
+  for (const range of ranges) {
+    if (range.end < nextStart) {
+      merged.push(range);
+    } else if (range.start > nextEnd) {
+      if (!inserted) {
+        merged.push({ start: nextStart, end: nextEnd });
+        inserted = true;
+      }
+      merged.push(range);
+    } else {
+      nextStart = Math.min(nextStart, range.start);
+      nextEnd = Math.max(nextEnd, range.end);
+    }
+  }
+  if (!inserted) merged.push({ start: nextStart, end: nextEnd });
+  ranges.length = 0;
+  ranges.push(...merged);
+}
+
+async function deleteChunks(db: IDBDatabase, range: IDBKeyRange): Promise<void> {
+  const readTx = db.transaction(CHUNKS_STORE, "readonly");
+  const keys = await requestResult(readTx.objectStore(CHUNKS_STORE).getAllKeys(range));
+  if (keys.length === 0) return;
+  const writeTx = db.transaction(CHUNKS_STORE, "readwrite");
+  const store = writeTx.objectStore(CHUNKS_STORE);
+  for (const key of keys) store.delete(key);
+  await transactionDone(writeTx);
+}
+
+/** Read every chunk of a part, in order, as one disk-backed Blob. */
+export async function readPartBlob(
+  sessionId: string,
+  jobId: string,
+  partIndex: number,
+): Promise<Blob | null> {
+  const db = await openPartsDb();
+  try {
+    const tx = db.transaction(CHUNKS_STORE, "readonly");
+    const chunks = await requestResult(
+      tx.objectStore(CHUNKS_STORE).getAll(partRange(sessionId, jobId, partIndex)),
+    );
+    if (chunks.length === 0) return null;
+    return new Blob(chunks as BlobPart[], {
+      type: "application/octet-stream",
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function hasPartChunks(
+  sessionId: string,
+  jobId: string,
+  partIndex: number,
+): Promise<boolean> {
+  const db = await openPartsDb();
+  try {
+    const tx = db.transaction(CHUNKS_STORE, "readonly");
+    const count = await requestResult(
+      tx.objectStore(CHUNKS_STORE).count(partRange(sessionId, jobId, partIndex)),
+    );
+    return count > 0;
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteJobChunks(
+  sessionId: string,
+  jobId: string,
+): Promise<void> {
+  const db = await openPartsDb();
+  try {
+    await deleteChunks(db, jobRange(sessionId, jobId));
+  } finally {
+    db.close();
+  }
+}
