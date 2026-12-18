@@ -18,18 +18,33 @@ export class AacWorkerError extends Error {
 
 export type AacWorkerPartRequest = Omit<AacPartWorkerRequest, "type">;
 
+export interface AacWorkerPartResult {
+  duration: number;
+  size: number;
+  /** Worker-side JS heap after the part, when the browser reports it. */
+  heapUsed?: number;
+  heapLimit?: number;
+}
+
 interface ActivePart {
   onProgress: (fraction: number) => void;
-  resolve: (value: { duration: number; size: number }) => void;
+  resolve: (value: AacWorkerPartResult) => void;
   reject: (error: AacWorkerError) => void;
   sawProgress: boolean;
 }
 
 /**
- * One long-lived inline worker handles every AAC part for the page session.
+ * One inline worker handles every AAC part of a run.
+ *
  * Creating and terminating a worker per part made memory ratchet up on iOS
- * across parts and runs (terminated worker heaps and native state were not
- * returned), so the worker is kept alive and its heap is recycled by the GC.
+ * across parts (each worker re-parsed the multi-hour input and its terminated
+ * heap was never returned), while keeping one worker for the whole page
+ * session kept a run's heap alive into the next run and made the second long
+ * run crash even earlier. The worker is therefore created lazily per run and
+ * reused across the parts of that run, then terminated when the queue drains
+ * (`releaseAacWorker`). That keeps the per-run input index cached but gives
+ * the next run a clean process heap.
+ *
  * Only a broken worker (error event) is discarded and recreated on demand.
  */
 let sharedWorker: Worker | null = null;
@@ -39,17 +54,25 @@ const stageFor = (part: ActivePart | null): WorkerFailureStage =>
   part?.sawProgress ? "encode" : "setup";
 
 function discardWorker(stage: WorkerFailureStage, message: string): void {
-  const worker = sharedWorker;
-  sharedWorker = null;
-  if (worker) {
-    worker.onmessage = null;
-    worker.onerror = null;
-    worker.onmessageerror = null;
-    worker.terminate();
-  }
+  releaseAacWorker();
   const part = activePart;
   activePart = null;
   part?.reject(new AacWorkerError(stage, message));
+}
+
+/**
+ * Terminate the shared worker and drop its heap. Called when a run finishes so
+ * the next run starts from a clean worker process instead of inheriting the
+ * previous run's retained demuxer index, muxer metadata and codec state.
+ */
+export function releaseAacWorker(): void {
+  const worker = sharedWorker;
+  sharedWorker = null;
+  if (!worker) return;
+  worker.onmessage = null;
+  worker.onerror = null;
+  worker.onmessageerror = null;
+  worker.terminate();
 }
 
 function handleWorkerMessage(event: MessageEvent<AacPartWorkerResponse>) {
@@ -63,7 +86,12 @@ function handleWorkerMessage(event: MessageEvent<AacPartWorkerResponse>) {
   }
   activePart = null;
   if (message.type === "done") {
-    part.resolve({ duration: message.duration, size: message.size });
+    part.resolve({
+      duration: message.duration,
+      size: message.size,
+      heapUsed: message.heapUsed,
+      heapLimit: message.heapLimit,
+    });
   } else if (message.type === "error") {
     part.reject(new AacWorkerError(message.stage, message.message));
   }
@@ -88,14 +116,14 @@ function ensureWorker(): Worker {
 }
 
 /**
- * Encode one AAC part in the shared inline worker. The worker stays alive
- * after the part is committed (only its per-job Input is released on the last
- * part), so subsequent parts and runs reuse the same worker and its heap.
+ * Encode one AAC part in the shared inline worker. The worker is reused across
+ * the parts of a run (its parsed Input is cached until the last part), and is
+ * terminated when the run finishes, so a later run starts with a clean heap.
  */
 export function encodeAacPartInWorker(
   request: AacWorkerPartRequest,
   onProgress: (fraction: number) => void,
-): Promise<{ duration: number; size: number }> {
+): Promise<AacWorkerPartResult> {
   if (activePart) {
     return Promise.reject(
       new AacWorkerError("setup", "an AAC part is already being encoded"),

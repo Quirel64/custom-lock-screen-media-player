@@ -15,19 +15,18 @@ import {
 } from "../lib/aacEncode";
 
 /**
- * All AAC parts are encoded by one long-lived dedicated worker. It is created
- * lazily on the first part and kept alive for the rest of the page session, so
- * a multi-part export never creates and destroys a worker per part. On iOS,
- * repeatedly spinning up and terminating workers that touch WebCodecs and
- * large OPFS files made memory ratchet up across parts and runs even though the
- * workers had been terminated; reusing a single worker keeps its heap in one
- * place where the GC can recycle it.
+ * All AAC parts of one run are encoded by one dedicated worker. It is created
+ * lazily on the first part and reused for the remaining parts of that run, then
+ * terminated by the page when the queue drains. Creating a worker per part
+ * re-parsed the multi-hour input for every part, and keeping one worker for the
+ * whole page session carried a run's retained heap into the next run, which
+ * made the second long run crash earlier on iOS. One worker per run keeps the
+ * index cache without inheriting memory across runs.
  *
  * The worker also remembers the opened Input (the parsed sample tables of a
  * multi-hour file are tens of MB) across the parts of the same job, so the
  * whole-file index is built once per run instead of once per part. It is
- * released after the last part or after any failure, while the worker itself
- * stays alive for the next run.
+ * released after the last part or after any failure.
  *
  * The worker also owns the OPFS file through createSyncAccessHandle(), so the
  * main thread never holds a writable stream or part-sized buffer.
@@ -62,8 +61,31 @@ export interface AacPartWorkerRequest {
 
 export type AacPartWorkerResponse =
   | { type: "progress"; fraction: number }
-  | { type: "done"; duration: number; size: number }
+  | {
+      type: "done";
+      duration: number;
+      size: number;
+      heapUsed?: number;
+      heapLimit?: number;
+    }
   | { type: "error"; stage: "setup" | "encode"; message: string };
+
+/**
+ * `performance.memory` is non-standard but WebKit exposes it on iOS, which is
+ * the only way to see how much JS heap the encoder worker is holding.
+ */
+function heapSnapshot(): { heapUsed?: number; heapLimit?: number } {
+  const memory = (
+    performance as unknown as {
+      memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
+    }
+  ).memory;
+  if (!memory) return {};
+  return {
+    heapUsed: memory.usedJSHeapSize,
+    heapLimit: memory.jsHeapSizeLimit,
+  };
+}
 
 /** OPFS sync access handles are not in the bundled DOM typings yet. */
 interface SyncAccessHandle {
@@ -267,7 +289,12 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
     // sync handle. Only an unexpected broken stream leaves it open here.
     closeAccess();
     if (request.finalPart) releaseCachedInput();
-    post({ type: "done", duration: result.duration, size: maxSize });
+    post({
+      type: "done",
+      duration: result.duration,
+      size: maxSize,
+      ...heapSnapshot(),
+    });
   } catch (error) {
     // Drop the cached input on any failure: the next job/run reopens it fresh
     // instead of continuing with possibly bad decoder state.

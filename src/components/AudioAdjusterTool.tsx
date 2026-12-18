@@ -7,12 +7,17 @@ import {
   EncodedPacketSink,
   Input,
   StreamTarget,
+  type InputAudioTrack,
   type InputVideoTrack,
   type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
 import { encodeAacPart, partFileName, type PlannedPart } from "../lib/aacEncode";
-import { AacWorkerError, encodeAacPartInWorker } from "../lib/aacWorkerClient";
+import {
+  AacWorkerError,
+  encodeAacPartInWorker,
+  releaseAacWorker,
+} from "../lib/aacWorkerClient";
 
 /**
  * Audio adjuster tool: bakes a gain into a file entirely on-device.
@@ -53,6 +58,14 @@ import { AacWorkerError, encodeAacPartInWorker } from "../lib/aacWorkerClient";
  * OPFS file in 4 MB chunks with fastStart disabled, so memory stays flat per
  * part. The previous run's preview element is also torn down before a new run,
  * because a mounted <video> keeps a decoder and read-ahead alive.
+ *
+ * Per-run worker (2026-12-18): a worker per part re-parsed the multi-hour
+ * input for every part; one worker kept for the whole page session carried its
+ * heap into the second run and crashed earlier. Now one worker is reused for
+ * all parts of a run and terminated when the queue finishes. The page also
+ * drops its own parsed index before the part loop (reopening it lazily only
+ * for the in-page fallback), and per-part logs include the reported JS heap
+ * (`performance.memory` on WebKit/Chromium) plus the device storage estimate.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -134,6 +147,39 @@ interface Preview {
 
 function bytesToMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * WebKit (including iOS Safari) exposes the non-standard `performance.memory`
+ * object; Chromium does too, Firefox does not. Reading it lets a part log show
+ * the JS heap before and after encoding so a memory ceiling can be spotted
+ * before it becomes a tab reload.
+ */
+function readHeap(): { used: number; limit: number } | null {
+  const memory = (
+    performance as unknown as {
+      memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
+    }
+  ).memory;
+  if (!memory) return null;
+  const used = memory.usedJSHeapSize;
+  const limit = memory.jsHeapSizeLimit;
+  if (!Number.isFinite(used) || !Number.isFinite(limit)) return null;
+  return { used, limit };
+}
+
+function heapLabel(heap: { used: number; limit: number } | null): string {
+  if (!heap) return "";
+  return ` · heap ${bytesToMb(heap.used)}${
+    heap.limit > 0 ? `/${bytesToMb(heap.limit)}` : ""
+  }`;
+}
+
+function workerHeapLabel(used?: number, limit?: number): string {
+  if (typeof used !== "number" || !Number.isFinite(used)) return "";
+  return ` · worker heap ${bytesToMb(used)}${
+    typeof limit === "number" && limit > 0 ? `/${bytesToMb(limit)}` : ""
+  }`;
 }
 
 function outputSummary(parts: OutputPart[]): string | null {
@@ -997,6 +1043,61 @@ export default function AudioAdjusterTool() {
     const createdUrls: string[] = [];
     let storedBytes = 0;
     let storedCount = 0;
+    // Tracks opened in the page itself. The worker parses its own copy of the
+    // file, so the page's index is dropped before the part loop (for a
+    // multi-hour file it is tens of MB of sample tables) and reopened lazily
+    // only if the in-page fallback actually runs.
+    let pageInput: Input | null = input;
+    let pageAudioTrack: InputAudioTrack | null = null;
+    let pageVideoTrack: InputVideoTrack | null = null;
+
+    const closePageTracks = () => {
+      pageAudioTrack = null;
+      pageVideoTrack = null;
+      const current = pageInput;
+      pageInput = null;
+      if (current) {
+        try {
+          current.dispose();
+        } catch {
+          /* already disposed */
+        }
+      }
+    };
+
+    const openPageTracks = async (): Promise<{
+      audioTrack: InputAudioTrack;
+      videoTrack: InputVideoTrack | null;
+    }> => {
+      if (pageInput && pageAudioTrack) {
+        return { audioTrack: pageAudioTrack, videoTrack: pageVideoTrack };
+      }
+      closePageTracks();
+      const reopened = new Input({
+        formats: ALL_FORMATS,
+        source: new BlobSource(job.file),
+      });
+      try {
+        if (!(await reopened.canRead())) {
+          throw new Error("unsupported container");
+        }
+        const audio = await reopened.getPrimaryAudioTrack();
+        if (!audio) throw new Error("no audio track");
+        pageInput = reopened;
+        pageAudioTrack = audio;
+        pageVideoTrack = keepableVideo
+          ? await reopened.getPrimaryVideoTrack()
+          : null;
+        return { audioTrack: audio, videoTrack: pageVideoTrack };
+      } catch (error) {
+        try {
+          reopened.dispose();
+        } catch {
+          /* already disposed */
+        }
+        throw error;
+      }
+    };
 
     try {
       if (!(await input.canRead())) {
@@ -1004,6 +1105,7 @@ export default function AudioAdjusterTool() {
       }
       const audioTrack = await input.getPrimaryAudioTrack();
       if (!audioTrack) throw new Error("no audio track");
+      pageAudioTrack = audioTrack;
 
       // Read the real track properties rather than trusting the add-time
       // probe: a container can omit them, and the encoder transform must know
@@ -1047,6 +1149,7 @@ export default function AudioAdjusterTool() {
       const videoTrack = keepableVideo
         ? await input.getPrimaryVideoTrack()
         : null;
+      pageVideoTrack = videoTrack;
       let videoCodec: VideoCodec | null = null;
       let decoderConfig: VideoDecoderConfig | null = null;
       let rotation: 0 | 90 | 180 | 270 = 0;
@@ -1085,6 +1188,11 @@ export default function AudioAdjusterTool() {
           parts.length === 1 ? "" : "s"
         }${videoCodec ? " (video split at keyframes)" : ""}`,
       );
+      // Everything the page needs from the demuxer is now known (tracks,
+      // codec config, duration, keyframe boundaries). Drop the page's parsed
+      // sample tables before the part loop so only the worker holds an index;
+      // the fallback reopens them if it is ever used.
+      closePageTracks();
       // Finish the once-per-page-load OPFS wipe before a worker opens a part
       // file there, so a slow mount-time wipe can never delete a live part.
       await initPartsStorage();
@@ -1128,19 +1236,21 @@ export default function AudioAdjusterTool() {
           }
         };
 
-        // Normally one part = one short-lived worker: it streams straight into
-        // an OPFS file via a sync access handle and is terminated once the part
-        // is committed, releasing its muxer and WebCodecs memory. If a browser
-        // cannot run that path, encode in the page as before (streamed OPFS
-        // write when supported, otherwise a RAM buffer / object URL).
+        // Normally the run's background worker encodes every part: it streams
+        // straight into an OPFS file via a sync access handle and the worker is
+        // terminated once the queue finishes, releasing its heap between runs.
+        // If a browser cannot run that path, encode in the page as before
+        // (streamed OPFS write when supported, otherwise a RAM buffer / object
+        // URL).
         const encodeInPage = async (): Promise<PartOutcome> => {
+          const pageTracks = await openPageTracks();
           const storedWriter = await openStoredPartWriter(job.id, partSpec);
           const bufferTarget = storedWriter ? null : new BufferTarget();
           let encoded: { duration: number };
           try {
             encoded = await encodeAacPart({
-              audioTrack,
-              videoTrack: videoCodec ? videoTrack : null,
+              audioTrack: pageTracks.audioTrack,
+              videoTrack: videoCodec ? pageTracks.videoTrack : null,
               videoCodec,
               decoderConfig,
               rotation,
@@ -1191,6 +1301,8 @@ export default function AudioAdjusterTool() {
         const partStartedAt = performance.now();
         let outcome: PartOutcome | null = null;
         let usedWorker = false;
+        let workerHeapUsed: number | undefined;
+        let workerHeapLimit: number | undefined;
         if (!workerPathUnavailableRef.current) {
           try {
             const workerResult = await encodeAacPartInWorker(
@@ -1222,6 +1334,8 @@ export default function AudioAdjusterTool() {
               url: null,
             };
             usedWorker = true;
+            workerHeapUsed = workerResult.heapUsed;
+            workerHeapLimit = workerResult.heapLimit;
           } catch (error) {
             if (error instanceof AacWorkerError && error.stage === "setup") {
               workerPathUnavailableRef.current = true;
@@ -1253,7 +1367,7 @@ export default function AudioAdjusterTool() {
         });
         if (usedWorker && index === 0) {
           log(
-            `${job.file.name}: background encoder active — one persistent worker, reused across parts and runs`,
+            `${job.file.name}: background encoder active — one worker for this run, terminated when the queue finishes`,
           );
         }
         log(
@@ -1261,7 +1375,10 @@ export default function AudioAdjusterTool() {
             size,
           )}${stored ? " (saved on device)" : " (kept in memory)"} in ${Math.round(
             performance.now() - partStartedAt,
-          )}ms`,
+          )}ms${heapLabel(readHeap())}${workerHeapLabel(
+            workerHeapUsed,
+            workerHeapLimit,
+          )}`,
         );
 
         // Let the page paint and give the browser's allocator a chance to
@@ -1334,7 +1451,7 @@ export default function AudioAdjusterTool() {
       );
       await processJobWholeFile(job, appliedGain, "MP3 fallback");
     } finally {
-      input.dispose();
+      closePageTracks();
     }
   };
 
@@ -1359,6 +1476,12 @@ export default function AudioAdjusterTool() {
     }
     setPreview(null);
     setRunning(true);
+    // Terminate any worker left over from a previous run and let React unmount
+    // the old preview element before the first part is encoded, so the new run
+    // starts from a clean worker heap and no stale media decoder is mounted.
+    releaseAacWorker();
+    workerPathUnavailableRef.current = false;
+    await new Promise((resolve) => setTimeout(resolve, 150));
     log(
       `processing ${pending.length} file(s) as ${formatRef.current.toUpperCase()}${
         keepVideoRef.current ? " (keep video when possible)" : " (audio only)"
@@ -1366,12 +1489,31 @@ export default function AudioAdjusterTool() {
         .map((job) => `${stem(job.file.name)} @ ${Math.round(job.gain * 100)}%`)
         .join(", ")}`,
     );
+    try {
+      const estimate = await navigator.storage?.estimate?.();
+      if (
+        estimate &&
+        typeof estimate.usage === "number" &&
+        typeof estimate.quota === "number"
+      ) {
+        log(
+          `device storage: ${bytesToMb(estimate.usage)} used of ${bytesToMb(
+            estimate.quota,
+          )}`,
+        );
+      }
+    } catch {
+      /* storage estimate unavailable */
+    }
     await acquireWakeLock();
     try {
       for (const job of pending) {
         await processJob(job);
       }
     } finally {
+      // End of run: drop the worker (and everything its heap retained for this
+      // run's cached input index and muxer) before the next run can start.
+      releaseAacWorker();
       await releaseWakeLock();
       setRunning(false);
       log("queue finished");
@@ -1730,12 +1872,13 @@ export default function AudioAdjusterTool() {
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
             part length is adjustable above; parts are encoded by one
-            long-lived background worker that muxes straight into device
-            storage (OPFS) in small chunks, reusing its heap and the file's
-            index across parts and runs instead of spawning a new worker each
-            time. Parts are read back one at a time for preview or download
+            background worker per run that muxes straight into device
+            storage (OPFS) in small chunks, reusing the file's index across
+            the parts of that run and terminating when the queue finishes.
+            Parts are read back one at a time for preview or download
             — no finished part is ever held whole in RAM, and the encoder's
-            working memory is released between runs. The limit below
+            working memory is released between runs. Each part's log line
+            shows the JS heap where the browser reports it. The limit below
             applies only to whole-file decoding — MP3 and the automatic
             fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
