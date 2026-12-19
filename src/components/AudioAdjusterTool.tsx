@@ -601,6 +601,7 @@ export default function AudioAdjusterTool() {
   const jobsRef = useRef<Job[]>([]);
   const outputUrlsRef = useRef<Set<string>>(new Set());
   const previewUrlRef = useRef<string | null>(null);
+  const previewMediaRef = useRef<HTMLMediaElement | null>(null);
   const downloadUrlRef = useRef<string | null>(null);
   const decodeContextRef = useRef<OfflineAudioContext | null>(null);
   const wakeLockRef = useRef<WakeLock | null>(null);
@@ -1176,13 +1177,20 @@ export default function AudioAdjusterTool() {
         const extension = videoCodec ? "mp4" : "m4a";
         const partSpec = { index, extension };
         let lastLoggedPct = -1;
+        const reportPhase = (phase: string) => {
+          log(
+            `${partLabel} · ${phase} (${Math.round(
+              (performance.now() - partStartLog) / 1000,
+            )}s)`,
+          );
+        };
         const reportProgress = (fraction: number) => {
           const now = performance.now();
           const pct = Math.floor(fraction * 100);
           if (
             fraction < 1 &&
             pct >= 20 &&
-            (pct - lastLoggedPct >= 20 || (pct >= 95 && pct - lastLoggedPct >= 4))
+            (pct - lastLoggedPct >= 20 || (pct >= 95 && pct - lastLoggedPct >= 1))
           ) {
             lastLoggedPct = pct;
             log(
@@ -1226,6 +1234,7 @@ export default function AudioAdjusterTool() {
               bitrate,
               target: storedWriter?.target ?? bufferTarget!,
               onProgress: reportProgress,
+              onPhase: reportPhase,
             });
           } catch (error) {
             if (storedWriter) await storedWriter.abort();
@@ -1288,6 +1297,7 @@ export default function AudioAdjusterTool() {
                 finalPart: index === parts.length - 1,
               },
               reportProgress,
+              reportPhase,
             );
             outcome = {
               duration: workerResult.duration,
@@ -1424,10 +1434,12 @@ export default function AudioAdjusterTool() {
       log("nothing pending — add files or clear finished ones");
       return;
     }
-    // A mounted preview <video>/<audio> keeps a decoder, an open file and its
-    // read-ahead alive. Leaving the previous run's preview on screen through
-    // the next export is what made repeated long runs degrade while the first
-    // run in a page session stayed clean, so drop it before starting.
+    // Drop the previous run's preview before exporting. A mounted
+    // <video>/<audio> keeps a decoder, an open file and its read-ahead alive;
+    // detach the media element's source explicitly (src removed + load()) so
+    // iOS Safari tears the player down now instead of holding the part and its
+    // decoder buffers as extra baseline memory for the next run.
+    detachPreviewMedia();
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
@@ -1443,7 +1455,7 @@ export default function AudioAdjusterTool() {
     // starts from a clean worker heap and no stale media decoder is mounted.
     releaseAacWorker();
     workerPathUnavailableRef.current = false;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     log(
       `processing ${pending.length} file(s) as ${formatRef.current.toUpperCase()}${
         keepVideoRef.current ? " (keep video when possible)" : " (audio only)"
@@ -1499,7 +1511,24 @@ export default function AudioAdjusterTool() {
     patch(id, { gain: clamped });
   };
 
+  const detachPreviewMedia = () => {
+    const media = previewMediaRef.current;
+    previewMediaRef.current = null;
+    if (!media) return;
+    try {
+      media.pause();
+      media.removeAttribute("src");
+      // load() with no source aborts the current resource load and releases
+      // the decoder/read-ahead immediately; unmounting alone can leave those
+      // buffers alive until the next GC on iOS.
+      media.load();
+    } catch {
+      /* element already gone */
+    }
+  };
+
   const releasePreviewUrl = () => {
+    detachPreviewMedia();
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
@@ -2209,12 +2238,22 @@ export default function AudioAdjusterTool() {
               </div>
               {preview.keptVideo ? (
                 <video
+                  ref={(el) => {
+                    previewMediaRef.current = el;
+                  }}
                   controls
                   src={preview.url}
                   className="w-full rounded-lg"
                 />
               ) : (
-                <audio controls src={preview.url} className="w-full" />
+                <audio
+                  ref={(el) => {
+                    previewMediaRef.current = el;
+                  }}
+                  controls
+                  src={preview.url}
+                  className="w-full"
+                />
               )}
             </div>
           ) : null}

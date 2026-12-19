@@ -84,6 +84,8 @@ export async function encodeAacPart(params: {
   bitrate: number;
   target: BufferTarget | StreamTarget;
   onProgress: (fraction: number) => void;
+  /** Coarse stage labels so a crash log shows which step was running. */
+  onPhase?: (phase: string) => void;
 }): Promise<{ duration: number }> {
   const {
     audioTrack,
@@ -101,6 +103,7 @@ export async function encodeAacPart(params: {
     bitrate,
     target,
     onProgress,
+    onPhase,
   } = params;
 
   const output = new Output({
@@ -134,7 +137,9 @@ export async function encodeAacPart(params: {
   }
 
   try {
+    onPhase?.("starting muxer");
     await output.start();
+    onPhase?.("decoding + encoding audio");
 
     const partDuration = Math.max(0.001, part.end - part.start);
     let lastAudioEnd = part.start;
@@ -163,6 +168,9 @@ export async function encodeAacPart(params: {
       }
     }
     audioSource.close();
+    onPhase?.(
+      videoSource && videoTrack ? "copying video packets" : "audio encoded",
+    );
 
     if (videoSource && videoTrack) {
       const sink = new EncodedPacketSink(videoTrack);
@@ -216,9 +224,12 @@ export async function encodeAacPart(params: {
         if (packetsSeen % 64 === 0) await yieldToUi();
       }
       videoSource.close();
+      onPhase?.("video copied");
     }
 
+    onPhase?.("finalizing muxer (moov write)");
     await output.finalize();
+    onPhase?.("muxer finalized");
     onProgress(1);
     return {
       duration: Math.max(0.001, lastAudioEnd - part.start),

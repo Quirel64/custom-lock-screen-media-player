@@ -10,7 +10,8 @@
  * file blobs) does release its space when the database is deleted, so parts
  * are streamed there instead in bounded chunks.
  *
- * Each part is stored as ordered 4 MB chunks (Blobs) under the array key
+ * Each part is stored as ordered 4 MB binary chunks (ArrayBuffers, not Blobs,
+ * so the bytes never enter Safari's blob registry) under the array key
  * [sessionId, jobId, partIndex, chunkIndex]. The first mount of a page load
  * deletes the whole database (`wipePartsDb`), which is what releases the
  * previous session's disk space.
@@ -121,7 +122,10 @@ interface PendingChunk {
  * interleaves tracks), so bytes are placed on a 4 MB grid and a grid chunk is
  * committed only once it is completely filled (or at finish for the tail).
  * At most a few grid chunks are buffered in RAM at a time; each committed
- * chunk is a Blob written to IndexedDB's on-disk blob storage.
+ * chunk is put into IndexedDB as a plain ArrayBuffer. Blob values were tried
+ * first, but on iPhone Safari cumulative stored bytes behaved like retained
+ * process memory (a crash near ~500 MB stored); binary records avoid the blob
+ * registry entirely.
  */
 export class IndexedPartWriter {
   private db: IDBDatabase | null = null;
@@ -237,7 +241,7 @@ export class IndexedPartWriter {
     if (!this.db) this.db = await openPartsDb();
     if (this.aborted) throw new Error("part writer was aborted");
     const tx = this.db.transaction(CHUNKS_STORE, "readonly");
-    const existing = await requestResult<Blob | undefined>(
+    const existing = await requestResult<ArrayBuffer | Blob | undefined>(
       tx.objectStore(CHUNKS_STORE).get([
         this.sessionId,
         this.jobId,
@@ -249,7 +253,10 @@ export class IndexedPartWriter {
       this.stored.delete(chunkIndex);
       return { buffer, ranges: [] };
     }
-    const bytes = new Uint8Array(await existing.arrayBuffer());
+    const bytes =
+      existing instanceof Blob
+        ? new Uint8Array(await existing.arrayBuffer())
+        : new Uint8Array(existing);
     const length = Math.min(bytes.byteLength, PARTS_CHUNK_BYTES);
     buffer.set(bytes.subarray(0, length));
     return { buffer, ranges: [{ start: 0, end: length }] };
@@ -259,13 +266,17 @@ export class IndexedPartWriter {
     chunkIndex: number,
     bytes: Uint8Array,
   ): Promise<void> {
-    const blob = new Blob([bytes as unknown as BlobPart], {
-      type: "application/octet-stream",
-    });
+    // Store an exact-size ArrayBuffer. Full grid chunks own their 4 MB buffer
+    // and are never reused after this call, so no copy is needed; partial tail
+    // chunks (subarrays of a grid chunk) are sliced down.
+    const record =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer;
     if (!this.db) this.db = await openPartsDb();
     if (this.aborted) throw new Error("part writer was aborted");
     const tx = this.db.transaction(CHUNKS_STORE, "readwrite");
-    tx.objectStore(CHUNKS_STORE).put(blob, [
+    tx.objectStore(CHUNKS_STORE).put(record, [
       this.sessionId,
       this.jobId,
       this.partIndex,
@@ -325,7 +336,7 @@ async function deleteChunks(db: IDBDatabase, range: IDBKeyRange): Promise<void> 
   await transactionDone(writeTx);
 }
 
-/** Read every chunk of a part, in order, as one disk-backed Blob. */
+/** Read every chunk of a part, in order, as one Blob. */
 export async function readPartBlob(
   sessionId: string,
   jobId: string,
@@ -338,9 +349,20 @@ export async function readPartBlob(
       tx.objectStore(CHUNKS_STORE).getAll(partRange(sessionId, jobId, partIndex)),
     );
     if (chunks.length === 0) return null;
-    return new Blob(chunks as BlobPart[], {
-      type: "application/octet-stream",
-    });
+    const parts: BlobPart[] = [];
+    for (const chunk of chunks as (ArrayBuffer | Blob | Uint8Array)[]) {
+      if (chunk instanceof Blob) parts.push(chunk);
+      else if (chunk instanceof ArrayBuffer) parts.push(chunk);
+      else {
+        parts.push(
+          chunk.buffer.slice(
+            chunk.byteOffset,
+            chunk.byteOffset + chunk.byteLength,
+          ) as ArrayBuffer,
+        );
+      }
+    }
+    return new Blob(parts, { type: "application/octet-stream" });
   } finally {
     db.close();
   }

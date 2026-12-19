@@ -28,6 +28,7 @@ export interface AacWorkerPartResult {
 
 interface ActivePart {
   onProgress: (fraction: number) => void;
+  onPhase?: (phase: string) => void;
   resolve: (value: AacWorkerPartResult) => void;
   reject: (error: AacWorkerError) => void;
   sawProgress: boolean;
@@ -85,6 +86,13 @@ function handleWorkerMessage(event: MessageEvent<AacPartWorkerResponse>) {
     part.onProgress(message.fraction);
     return;
   }
+  if (message.type === "phase") {
+    // Phase lines also arrive during setup (input index opening), so they must
+    // not mark the part as encoding — a setup failure still falls back to the
+    // in-page encoder.
+    part.onPhase?.(message.phase);
+    return;
+  }
   activePart = null;
   if (message.type === "done") {
     part.resolve({
@@ -124,6 +132,7 @@ function ensureWorker(): Worker {
 export function encodeAacPartInWorker(
   request: AacWorkerPartRequest,
   onProgress: (fraction: number) => void,
+  onPhase?: (phase: string) => void,
 ): Promise<AacWorkerPartResult> {
   if (activePart) {
     return Promise.reject(
@@ -142,6 +151,7 @@ export function encodeAacPartInWorker(
   return new Promise((resolve, reject) => {
     activePart = {
       onProgress,
+      onPhase,
       resolve,
       reject,
       sawProgress: false,

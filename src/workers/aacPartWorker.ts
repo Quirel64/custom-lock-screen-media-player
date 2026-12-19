@@ -55,6 +55,7 @@ export interface AacPartWorkerRequest {
 
 export type AacPartWorkerResponse =
   | { type: "progress"; fraction: number }
+  | { type: "phase"; phase: string }
   | {
       type: "done";
       duration: number;
@@ -188,6 +189,15 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
 
     // Reuse the parsed input across parts of the same job so the multi-hour
     // file's sample tables are allocated once per run, not once per part.
+    const cached = Boolean(
+      cachedInput &&
+        cachedInput.jobId === request.jobId &&
+        cachedInput.videoCodec === request.videoCodec,
+    );
+    post({
+      type: "phase",
+      phase: cached ? "using cached input index" : "opening input index",
+    });
     const opened = await openCachedInput(request);
 
     stage = "encode";
@@ -214,11 +224,14 @@ async function run(request: AacPartWorkerRequest): Promise<void> {
           post({ type: "progress", fraction });
         }
       },
+      onPhase: (phase) => post({ type: "phase", phase }),
     });
 
-    // output.finalize() already closed the stream target; finish() closes the
-    // database handle and reports the committed byte length.
+    // output.finalize() already closed the stream target; finish() flushes the
+    // tail chunks to IndexedDB, closes the database handle and reports size.
+    post({ type: "phase", phase: "flushing stored chunks" });
     const size = await writer.finish();
+    post({ type: "phase", phase: "all chunks stored" });
     if (request.finalPart) releaseCachedInput();
     post({
       type: "done",
