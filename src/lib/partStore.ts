@@ -10,11 +10,16 @@
  * file blobs) does release its space when the database is deleted, so parts
  * are streamed there instead in bounded chunks.
  *
- * Each part is stored as ordered 4 MB binary chunks (ArrayBuffers, not Blobs,
- * so the bytes never enter Safari's blob registry) under the array key
- * [sessionId, jobId, partIndex, chunkIndex]. The first mount of a page load
- * deletes the whole database (`wipePartsDb`), which is what releases the
- * previous session's disk space.
+ * Each part is stored as ordered 4 MB chunks (Blobs) under the array key
+ * [sessionId, jobId, partIndex, chunkIndex]. Storing ArrayBuffer records was
+ * tried as a workaround for iOS memory growth, but it put half a gigabyte of
+ * binary data inside the IndexedDB SQLite database (where it stayed charged
+ * to Safari's storage process while a part was read back or written) and made
+ * read-back load every chunk into JS memory. Blob values are kept as files on
+ * disk by WebKit, and a part read back is just a composite Blob of those
+ * chunk Blobs with no byte copies. The first mount of a page load deletes the
+ * whole database (`wipePartsDb`), which is what releases the previous
+ * session's disk space.
  */
 
 export const PARTS_DB_NAME = "audio-adjuster-parts";
@@ -122,10 +127,11 @@ interface PendingChunk {
  * interleaves tracks), so bytes are placed on a 4 MB grid and a grid chunk is
  * committed only once it is completely filled (or at finish for the tail).
  * At most a few grid chunks are buffered in RAM at a time; each committed
- * chunk is put into IndexedDB as a plain ArrayBuffer. Blob values were tried
- * first, but on iPhone Safari cumulative stored bytes behaved like retained
- * process memory (a crash near ~500 MB stored); binary records avoid the blob
- * registry entirely.
+ * chunk is put into IndexedDB as a Blob so WebKit writes it to a file and only
+ * the small reference stays in the database. ArrayBuffer records were tried
+ * first and made the second run crash just as reliably, while also forcing
+ * read-back to load whole parts into JS memory (which crashed downloads and
+ * previews after a few taps).
  */
 export class IndexedPartWriter {
   private db: IDBDatabase | null = null;
@@ -266,17 +272,16 @@ export class IndexedPartWriter {
     chunkIndex: number,
     bytes: Uint8Array,
   ): Promise<void> {
-    // Store an exact-size ArrayBuffer. Full grid chunks own their 4 MB buffer
-    // and are never reused after this call, so no copy is needed; partial tail
-    // chunks (subarrays of a grid chunk) are sliced down.
-    const record =
-      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-        ? bytes.buffer
-        : bytes.slice().buffer;
+    // A Blob is written to a file by WebKit's blob store and only the tiny
+    // reference is indexed. Partial tail chunks are views into a full 4 MB
+    // grid buffer; the Blob constructor copies exactly the view.
+    const blob = new Blob([bytes as unknown as BlobPart], {
+      type: "application/octet-stream",
+    });
     if (!this.db) this.db = await openPartsDb();
     if (this.aborted) throw new Error("part writer was aborted");
     const tx = this.db.transaction(CHUNKS_STORE, "readwrite");
-    tx.objectStore(CHUNKS_STORE).put(record, [
+    tx.objectStore(CHUNKS_STORE).put(blob, [
       this.sessionId,
       this.jobId,
       this.partIndex,
@@ -336,33 +341,42 @@ async function deleteChunks(db: IDBDatabase, range: IDBKeyRange): Promise<void> 
   await transactionDone(writeTx);
 }
 
-/** Read every chunk of a part, in order, as one Blob. */
+/**
+ * Read every chunk of a part, in order, as one Blob. Chunk values are Blobs
+ * on disk, so this hands back a composite Blob and never pulls the part into
+ * JS memory. ArrayBuffer chunks from older records are converted one at a time
+ * so no single chunk exceeds 4 MB of extra memory.
+ */
 export async function readPartBlob(
   sessionId: string,
   jobId: string,
   partIndex: number,
+  type = "application/octet-stream",
 ): Promise<Blob | null> {
   const db = await openPartsDb();
   try {
     const tx = db.transaction(CHUNKS_STORE, "readonly");
-    const chunks = await requestResult(
+    const chunks = (await requestResult(
       tx.objectStore(CHUNKS_STORE).getAll(partRange(sessionId, jobId, partIndex)),
-    );
+    )) as (ArrayBuffer | Blob | Uint8Array)[];
     if (chunks.length === 0) return null;
-    const parts: BlobPart[] = [];
-    for (const chunk of chunks as (ArrayBuffer | Blob | Uint8Array)[]) {
-      if (chunk instanceof Blob) parts.push(chunk);
-      else if (chunk instanceof ArrayBuffer) parts.push(chunk);
-      else {
+    const parts: Blob[] = [];
+    for (const chunk of chunks) {
+      if (chunk instanceof Blob) {
+        parts.push(chunk);
+      } else if (chunk instanceof ArrayBuffer) {
         parts.push(
-          chunk.buffer.slice(
-            chunk.byteOffset,
-            chunk.byteOffset + chunk.byteLength,
-          ) as ArrayBuffer,
+          new Blob([chunk], { type: "application/octet-stream" }),
         );
+      } else {
+        const copy = chunk.buffer.slice(
+          chunk.byteOffset,
+          chunk.byteOffset + chunk.byteLength,
+        ) as ArrayBuffer;
+        parts.push(new Blob([copy], { type: "application/octet-stream" }));
       }
     }
-    return new Blob(parts, { type: "application/octet-stream" });
+    return new Blob(parts, { type });
   } finally {
     db.close();
   }

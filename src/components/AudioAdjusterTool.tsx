@@ -12,7 +12,7 @@ import {
   type StreamTargetChunk,
   type VideoCodec,
 } from "mediabunny";
-import { encodeAacPart, partFileName, type PlannedPart } from "../lib/aacEncode";
+import { encodeAacPart, type PlannedPart } from "../lib/aacEncode";
 import {
   IndexedPartWriter,
   PARTS_CHUNK_BYTES,
@@ -82,6 +82,17 @@ import {
  * deleted, like the main media player's files. The tool log is mirrored to
  * sessionStorage and restored after a reload, so the lines before a crash
  * reload remain visible.
+ *
+ * Read-back and per-job reset (2026-12-19): after a 5.5 h run survived, the
+ * next failures were all read-backs: a 4th back-to-back download, a 2nd
+ * preview, and a 2nd job in the same queue. Chunks are Blobs on disk again
+ * (ArrayBuffer records put ~350 MB inside the IDB SQLite database and forced
+ * whole parts into JS memory on read). Only one stored part is materialised at
+ * a time: reading another part first drops the mounted preview (media element
+ * detached, URL revoked) and the previous download URL. Each job in a queue
+ * also releases the worker when it finishes instead of carrying that worker's
+ * heap into the next job. The only true reset of Safari's process memory that
+ * JS cannot force is a page reload; releasing references is what we can do.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -136,8 +147,10 @@ const DEFAULT_PART_MINUTES = 60;
 // the tab's memory once earlier parts were also retained.
 const MIN_PART_SECONDS = 30;
 const TARGET_PART_BYTES = 96 * 1024 * 1024;
-// Longest download URL lifetime for a part read back from device storage.
-const TRANSIENT_URL_MS = 5 * 60 * 1000;
+// Longest lifetime of the last read-back download URL. The part's chunks stay
+// as disk-backed Blobs, so this is a lightweight reference, but it is still
+// revoked once Safari has had time to save the file.
+const TRANSIENT_URL_MS = 2 * 60 * 1000;
 // Auto-preview is only for small results. Previewing reads the whole part back
 // from device storage and hands it to a <video>/<audio>, which starts a decoder
 // and read-ahead; at the end of a multi-part run that extra spike crashed iOS
@@ -375,15 +388,18 @@ async function openStoredPartWriter(
   };
 }
 
+/**
+ * Rebuild one stored part as a composite Blob of its IndexedDB chunk Blobs.
+ * No byte copies and no File wrapper: WebKit keeps the chunks as files and
+ * only the composition is held in memory.
+ */
 async function readStoredPart(
   jobId: string,
   part: { index: number; extension: string },
-): Promise<File | null> {
+): Promise<Blob | null> {
   try {
-    const blob = await readPartBlob(PARTS_SESSION_ID, jobId, part.index);
-    if (!blob) return null;
     const type = part.extension === "mp4" ? "video/mp4" : "audio/mp4";
-    return new File([blob], partFileName(part), { type });
+    return await readPartBlob(PARTS_SESSION_ID, jobId, part.index, type);
   } catch {
     return null;
   }
@@ -1345,7 +1361,7 @@ export default function AudioAdjusterTool() {
         });
         if (usedWorker && index === 0) {
           log(
-            `${job.file.name}: background encoder active — one worker for this run, terminated when the queue finishes`,
+            `${job.file.name}: background encoder active — one worker for this file, released when it finishes`,
           );
         }
         log(
@@ -1446,20 +1462,14 @@ export default function AudioAdjusterTool() {
       log("nothing pending — add files or clear finished ones");
       return;
     }
-    // Drop the previous run's preview before exporting. A mounted
-    // <video>/<audio> keeps a decoder, an open file and its read-ahead alive;
-    // detach the media element's source explicitly (src removed + load()) so
-    // iOS Safari tears the player down now instead of holding the part and its
-    // decoder buffers as extra baseline memory for the next run.
-    detachPreviewMedia();
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
-    }
-    if (downloadUrlRef.current) {
-      URL.revokeObjectURL(downloadUrlRef.current);
-      downloadUrlRef.current = null;
-    }
+    // Drop the previous run's preview and download URLs before exporting. A
+    // mounted <video>/<audio> keeps a decoder, an open file and its read-ahead
+    // alive; releasePreviewUrl detaches the media source explicitly (src
+    // removed + load()) so iOS Safari tears the player down now instead of
+    // holding the part and its decoder buffers as extra baseline memory for
+    // the next run.
+    releasePreviewUrl();
+    releaseTransientDownloadUrl();
     setPreview(null);
     setRunning(true);
     // Terminate any worker left over from a previous run and let React unmount
@@ -1493,8 +1503,23 @@ export default function AudioAdjusterTool() {
     }
     await acquireWakeLock();
     try {
-      for (const job of pending) {
+      for (let index = 0; index < pending.length; index += 1) {
+        const job = pending[index];
         await processJob(job);
+        // One worker per job, not one per queue click: a queue can hold the
+        // same file twice (e.g. 100% and 150%), and carrying the first job's
+        // encoder worker, cached input index and native codec state into the
+        // second job made the later job crash mid-run on iOS. Terminating
+        // between jobs gives each one a fresh worker and a fresh parse.
+        const hasNext = index < pending.length - 1;
+        if (releaseAacWorker()) {
+          log(
+            hasNext
+              ? `${job.file.name}: encoder worker released before the next job — heap freed`
+              : "background encoder worker terminated — heap released",
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } finally {
       // End of run: drop the worker (and everything its heap retained for this
@@ -1547,6 +1572,12 @@ export default function AudioAdjusterTool() {
     }
   };
 
+  const releaseTransientDownloadUrl = () => {
+    const url = downloadUrlRef.current;
+    downloadUrlRef.current = null;
+    if (url) URL.revokeObjectURL(url);
+  };
+
   const releaseJobUrls = (job: Job) => {
     for (const part of job.outParts) {
       if (part.url) {
@@ -1569,14 +1600,32 @@ export default function AudioAdjusterTool() {
         : ""
     }.${part.extension}`;
 
-  /** Read one stored part on demand; never keep every finished part in RAM. */
+  /**
+   * Read one stored part on demand; never keep every finished part in memory.
+   *
+   * Only one stored part is allowed to be materialised in the browser at a
+   * time. Before reading another one, drop the mounted preview (its media
+   * element, decoder/read-ahead and blob URL) and the previous download URL.
+   * Holding the old part through the next read is what made a second preview
+   * and the fourth back-to-back download crash iOS Safari: each read-back
+   * costs a part-sized spike in the storage/media processes that is not
+   * returned until the reference is gone.
+   */
   const resolvePartUrl = async (
     job: Job,
     part: OutputPart,
   ): Promise<{ url: string; transient: boolean } | null> => {
     if (part.url) return { url: part.url, transient: false };
-    const file = await readStoredPart(job.id, part);
-    if (!file) {
+    if (previewMediaRef.current || previewUrlRef.current) {
+      log(
+        `${job.file.name}: closing the open preview to free its part before reading another`,
+      );
+    }
+    releasePreviewUrl();
+    setPreview(null);
+    releaseTransientDownloadUrl();
+    const blob = await readStoredPart(job.id, part);
+    if (!blob) {
       log(
         `${job.file.name}: part ${
           part.index + 1
@@ -1584,7 +1633,7 @@ export default function AudioAdjusterTool() {
       );
       return null;
     }
-    return { url: URL.createObjectURL(file), transient: true };
+    return { url: URL.createObjectURL(blob), transient: true };
   };
 
   const showPreview = async (job: Job, part: OutputPart) => {
@@ -1592,8 +1641,8 @@ export default function AudioAdjusterTool() {
       part.count
     }`;
     if (!part.url) {
-      // Reading a stored part rebuilds it in memory from IndexedDB chunks. Log
-      // both sides so a crash leaves "reading from device storage" as the last
+      // Reading a stored part rebuilds it from IndexedDB chunks. Log both
+      // sides so a crash leaves "reading from device storage" as the last
       // line when the read or the media element was the tipping point.
       log(`${previewLabel} — reading from device storage…`);
     }
@@ -1621,20 +1670,6 @@ export default function AudioAdjusterTool() {
     link.href = resolved.url;
     link.download = downloadNameFor(job, part);
     link.rel = "noopener";
-    // Keep at most one recent transient download URL plus a short grace for
-    // the previous one. Downloading six 60 MB parts back-to-back must not
-    // leave hundreds of MB of blobs in memory.
-    if (resolved.transient) {
-      const previous = downloadUrlRef.current;
-      downloadUrlRef.current = resolved.url;
-      if (previous && previous !== resolved.url) {
-        window.setTimeout(() => {
-          if (downloadUrlRef.current !== previous) {
-            URL.revokeObjectURL(previous);
-          }
-        }, 20_000);
-      }
-    }
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -1645,11 +1680,12 @@ export default function AudioAdjusterTool() {
     );
     if (resolved.transient) {
       const url = resolved.url;
-      // Also give iOS time to finish saving if nothing else is downloaded.
+      downloadUrlRef.current = url;
+      // Give iOS time to finish saving the last part, then drop the URL. The
+      // next download releases it earlier, before reading its own part.
       window.setTimeout(() => {
         if (downloadUrlRef.current === url) {
-          URL.revokeObjectURL(url);
-          downloadUrlRef.current = null;
+          releaseTransientDownloadUrl();
         }
       }, TRANSIENT_URL_MS);
     }

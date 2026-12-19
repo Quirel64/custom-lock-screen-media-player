@@ -35,16 +35,16 @@ interface ActivePart {
 }
 
 /**
- * One inline worker handles every AAC part of a run.
+ * One inline worker handles every part of one job.
  *
  * Creating and terminating a worker per part made memory ratchet up on iOS
  * across parts (each worker re-parsed the multi-hour input and its terminated
  * heap was never returned), while keeping one worker for the whole page
  * session kept a run's heap alive into the next run and made the second long
- * run crash even earlier. The worker is therefore created lazily per run and
- * reused across the parts of that run, then terminated when the queue drains
- * (`releaseAacWorker`). That keeps the per-run input index cached but gives
- * the next run a clean process heap.
+ * run crash even earlier. The worker is therefore created lazily per job and
+ * reused across the parts of that job, then terminated when the job finishes
+ * (`releaseAacWorker`). That keeps the job's input index cached but gives the
+ * next job (including a second file in the same queue) a fresh worker heap.
  *
  * Only a broken worker (error event) is discarded and recreated on demand.
  */
@@ -126,8 +126,8 @@ function ensureWorker(): Worker {
 
 /**
  * Encode one AAC part in the shared inline worker. The worker is reused across
- * the parts of a run (its parsed Input is cached until the last part), and is
- * terminated when the run finishes, so a later run starts with a clean heap.
+ * the parts of a job (its parsed Input is cached until the last part), and is
+ * terminated when the job finishes, so a later job starts with a clean heap.
  */
 export function encodeAacPartInWorker(
   request: AacWorkerPartRequest,
