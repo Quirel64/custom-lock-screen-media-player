@@ -138,6 +138,12 @@ const MIN_PART_SECONDS = 30;
 const TARGET_PART_BYTES = 96 * 1024 * 1024;
 // Longest download URL lifetime for a part read back from device storage.
 const TRANSIENT_URL_MS = 5 * 60 * 1000;
+// Auto-preview is only for small results. Previewing reads the whole part back
+// from device storage and hands it to a <video>/<audio>, which starts a decoder
+// and read-ahead; at the end of a multi-part run that extra spike crashed iOS
+// Safari immediately after "queue finished". Larger results wait for an
+// explicit Preview tap so the user can download first.
+const AUTO_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 
 type OutputFormat = "aac" | "mp3";
 
@@ -1395,7 +1401,13 @@ export default function AudioAdjusterTool() {
         outGain: appliedGain,
       });
       const first = results[0];
-      if (first) void showPreview(job, first);
+      if (first && totalBytes <= AUTO_PREVIEW_MAX_BYTES) {
+        void showPreview(job, first);
+      } else if (first) {
+        log(
+          `${job.file.name}: ready — tap Preview or Download on a part (auto-preview skipped to keep the finished run stable)`,
+        );
+      }
       log(
         `${job.file.name}: AAC ready in ${encodeMs}ms — ${bytesToMb(
           totalBytes,
@@ -1576,8 +1588,18 @@ export default function AudioAdjusterTool() {
   };
 
   const showPreview = async (job: Job, part: OutputPart) => {
+    const previewLabel = `${job.file.name}: preview part ${part.index + 1}/${
+      part.count
+    }`;
+    if (!part.url) {
+      // Reading a stored part rebuilds it in memory from IndexedDB chunks. Log
+      // both sides so a crash leaves "reading from device storage" as the last
+      // line when the read or the media element was the tipping point.
+      log(`${previewLabel} — reading from device storage…`);
+    }
     const resolved = await resolvePartUrl(job, part);
     if (!resolved) return;
+    if (!part.url) log(`${previewLabel} — ready`);
     releasePreviewUrl();
     if (resolved.transient) previewUrlRef.current = resolved.url;
     setPreview({
@@ -2242,6 +2264,7 @@ export default function AudioAdjusterTool() {
                     previewMediaRef.current = el;
                   }}
                   controls
+                  preload="metadata"
                   src={preview.url}
                   className="w-full rounded-lg"
                 />
@@ -2251,6 +2274,7 @@ export default function AudioAdjusterTool() {
                     previewMediaRef.current = el;
                   }}
                   controls
+                  preload="metadata"
                   src={preview.url}
                   className="w-full"
                 />
