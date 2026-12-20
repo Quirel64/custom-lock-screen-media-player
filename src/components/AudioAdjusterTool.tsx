@@ -17,8 +17,12 @@ import {
   IndexedPartWriter,
   PARTS_CHUNK_BYTES,
   deleteJobChunks,
+  hasPartChunks,
+  loadSessionState,
   openPartsDb,
+  pruneSessionChunks,
   readPartBlob,
+  saveSessionState,
   wipePartsDb,
 } from "../lib/partStore";
 import {
@@ -67,12 +71,13 @@ import {
  * per part. The previous run's preview element is also torn down before a new
  * run, because a mounted <video> keeps a decoder and read-ahead alive.
  *
- * Per-run worker (2026-12-18): a worker per part re-parsed the multi-hour
+ * Per-job worker (2026-12-18): a worker per part re-parsed the multi-hour
  * input for every part; one worker kept for the whole page session carried its
  * heap into the second run and crashed earlier. Now one worker is reused for
- * all parts of a run and terminated when the queue finishes. The page also
- * drops its own parsed index before the part loop (reopening it lazily only
- * for the in-page fallback), and per-part logs include the reported JS heap
+ * all parts of one job and terminated when that job finishes, so the next job
+ * (even in the same queue) gets a fresh worker heap. The page also drops its
+ * own parsed index before the part loop (reopening it lazily only for the
+ * in-page fallback), and per-part logs include the reported JS heap
  * (`performance.memory`; not exposed by iOS Safari) plus the storage estimate.
  *
  * IndexedDB parts + persistent log (2026-12-18): parts moved from OPFS to
@@ -91,8 +96,11 @@ import {
  * a time: reading another part first drops the mounted preview (media element
  * detached, URL revoked) and the previous download URL. Each job in a queue
  * also releases the worker when it finishes instead of carrying that worker's
- * heap into the next job. The only true reset of Safari's process memory that
- * JS cannot force is a page reload; releasing references is what we can do.
+ * heap into the next job. A page reload cannot be prevented from resetting
+ * Safari's process memory when JS references are released, so the parts
+ * database and job/part metadata now survive a reload in the same tab: finished
+ * parts are restored for preview/download, and re-adding the source file
+ * resumes an interrupted export from its next unfinished part.
  */
 
 const DEFAULT_MAX_DECODED_MB = 350;
@@ -168,6 +176,7 @@ type JobStatus =
   | "decoding"
   | "encoding"
   | "done"
+  | "partial"
   | "error"
   | "skipped";
 
@@ -192,6 +201,9 @@ interface PartOutcome {
 interface Job {
   id: string;
   file: File;
+  /** Original source identity, kept so a re-added file can resume a partial job. */
+  fileSize: number;
+  fileLastModified: number;
   metaDuration: number | null;
   estPcmMb: number | null;
   sampleRate: number | null;
@@ -204,6 +216,42 @@ interface Job {
   progress: number;
   outParts: OutputPart[];
   outGain: number | null;
+  /** Boundaries computed for this run, used to validate a resumed job. */
+  plannedParts: PlannedPart[] | null;
+}
+
+interface PersistedPart {
+  index: number;
+  count: number;
+  extension: string;
+  size: number;
+  duration: number;
+  keptVideo: boolean;
+}
+
+interface PersistedJob {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  fileLastModified: number;
+  metaDuration: number | null;
+  estPcmMb: number | null;
+  sampleRate: number | null;
+  channels: number | null;
+  hasVideo: boolean;
+  videoCodec: string | null;
+  gain: number;
+  status: JobStatus;
+  message: string;
+  progress: number;
+  outParts: PersistedPart[];
+  outGain: number | null;
+  plannedParts: PlannedPart[] | null;
+}
+
+interface PersistedSession {
+  version: 1;
+  jobs: PersistedJob[];
 }
 
 interface Preview {
@@ -303,12 +351,35 @@ function loadPartMinutes(): number {
   return DEFAULT_PART_MINUTES;
 }
 
-// A new page load starts a new session. Switching tabs inside the app does not
-// reload the page, so it does not wipe the parts; a refresh does, which is what
-// we want because the download links only live for the page session.
-const PARTS_SESSION_ID = `${Date.now().toString(36)}-${Math.random()
-  .toString(36)
-  .slice(2, 8)}`;
+// A session id is remembered in sessionStorage for the tab. A brand new tab
+// (no id) gets a fresh session and wipes the previous session's parts. A page
+// reload — including iOS Safari's automatic reload after a crash — keeps the
+// same id, so the stored parts and job metadata stay available. A new tab or
+// explicit Clear still removes them.
+const PARTS_SESSION_KEY = "audio-adjuster-parts-session-v1";
+
+function createSessionId(): string {
+  return `${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+}
+
+function loadPartsSession(): { id: string; resumed: boolean } {
+  try {
+    const existing = window.sessionStorage.getItem(PARTS_SESSION_KEY);
+    if (existing) return { id: existing, resumed: true };
+    const id = createSessionId();
+    window.sessionStorage.setItem(PARTS_SESSION_KEY, id);
+    return { id, resumed: false };
+  } catch {
+    /* sessionStorage may be unavailable */
+    return { id: createSessionId(), resumed: false };
+  }
+}
+
+const PARTS_SESSION = loadPartsSession();
+const PARTS_SESSION_ID = PARTS_SESSION.id;
+const PARTS_SESSION_RESUMED = PARTS_SESSION.resumed;
 
 let partsStorageReady: Promise<boolean> | null = null;
 
@@ -316,13 +387,198 @@ let partsStorageReady: Promise<boolean> | null = null;
  * Finished parts live in IndexedDB (see partStore.ts) instead of being kept
  * alive as object URLs or written to OPFS. IndexedDB is what the main media
  * player uses for its file blobs: unlike OPFS on iPhone, deleting its database
- * actually returns the disk space. The first mount of a page load deletes the
- * whole parts database, wiping the previous session.
+ * actually returns the disk space. A new session wipes the whole parts
+ * database; a reload in the same tab reopens it.
  */
 function initPartsStorage(): Promise<boolean> {
   if (partsStorageReady) return partsStorageReady;
-  partsStorageReady = wipePartsDb().catch(() => false);
+  partsStorageReady = (
+    PARTS_SESSION_RESUMED
+      ? openPartsDb().then((db) => {
+          db.close();
+          return true;
+        })
+      : wipePartsDb()
+  ).catch(() => false);
   return partsStorageReady;
+}
+
+/** Small JSON metadata written to the same IndexedDB as the part chunks. */
+function serializeJobs(jobs: Job[]): PersistedSession {
+  return {
+    version: 1,
+    jobs: jobs
+      .filter((job) => job.outParts.some((part) => part.stored))
+      .map((job) => ({
+        id: job.id,
+        fileName: job.file.name,
+        fileSize: job.fileSize,
+        fileLastModified: job.fileLastModified,
+        metaDuration: job.metaDuration,
+        estPcmMb: job.estPcmMb,
+        sampleRate: job.sampleRate,
+        channels: job.channels,
+        hasVideo: job.hasVideo,
+        videoCodec: job.videoCodec,
+        gain: job.gain,
+        status: job.status,
+        message: job.message,
+        progress: job.progress,
+        outParts: job.outParts
+          .filter((part) => part.stored)
+          .map((part) => ({
+            index: part.index,
+            count: part.count,
+            extension: part.extension,
+            size: part.size,
+            duration: part.duration,
+            keptVideo: part.keptVideo,
+          })),
+        outGain: job.outGain,
+        plannedParts: job.plannedParts
+          ? job.plannedParts.map(({ start, end }) => ({ start, end }))
+          : null,
+      })),
+  };
+}
+
+let partsPersistenceQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Queue a metadata snapshot write. Progress updates do not trigger this; it is
+ * called when parts are added, a part finishes, a job ends, or a job is
+ * removed, so an interrupted run still has all previously finished parts
+ * recorded on disk.
+ */
+function persistJobsSnapshot(jobs: Job[]): Promise<void> {
+  const state = serializeJobs(jobs);
+  partsPersistenceQueue = partsPersistenceQueue
+    .then(() => saveSessionState(PARTS_SESSION_ID, state))
+    .catch(() => {
+      /* storage unavailable — nothing to persist */
+    });
+  return partsPersistenceQueue;
+}
+
+function parsePlannedParts(value: unknown): PlannedPart[] | null {
+  if (!Array.isArray(value)) return null;
+  const parts: PlannedPart[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { start?: unknown; end?: unknown };
+    if (
+      typeof record.start !== "number" ||
+      typeof record.end !== "number" ||
+      !Number.isFinite(record.start) ||
+      !Number.isFinite(record.end)
+    ) {
+      continue;
+    }
+    parts.push({ start: record.start, end: record.end });
+  }
+  return parts.length > 0 ? parts : null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Rebuild queue rows for stored parts from the metadata snapshot. Only parts
+ * whose chunks actually exist are restored; a job with only some of its parts
+ * comes back as `partial` so the saved parts stay usable and re-adding the same
+ * source file can resume the remaining parts.
+ */
+async function restoreSessionJobs(raw: unknown): Promise<Job[]> {
+  if (!raw || typeof raw !== "object") return [];
+  const state = raw as { jobs?: unknown };
+  if (!Array.isArray(state.jobs)) return [];
+  const restored: Job[] = [];
+  for (const item of state.jobs) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Partial<PersistedJob>;
+    if (typeof record.id !== "string" || typeof record.fileName !== "string") {
+      continue;
+    }
+    if (!Array.isArray(record.outParts)) continue;
+    const parts: OutputPart[] = [];
+    for (const rawPart of record.outParts as unknown[]) {
+      if (!rawPart || typeof rawPart !== "object") continue;
+      const part = rawPart as Partial<PersistedPart>;
+      if (
+        typeof part.index !== "number" ||
+        !Number.isInteger(part.index) ||
+        part.index < 0 ||
+        typeof part.extension !== "string" ||
+        typeof part.size !== "number" ||
+        typeof part.duration !== "number" ||
+        typeof part.count !== "number" ||
+        typeof part.keptVideo !== "boolean"
+      ) {
+        continue;
+      }
+      try {
+        if (!(await hasPartChunks(PARTS_SESSION_ID, record.id, part.index))) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      parts.push({
+        url: null,
+        stored: true,
+        size: part.size,
+        duration: part.duration,
+        extension: part.extension,
+        keptVideo: part.keptVideo,
+        index: part.index,
+        count: part.count,
+      });
+    }
+    if (parts.length === 0) continue;
+    parts.sort((a, b) => a.index - b.index);
+    const plannedParts = parsePlannedParts(record.plannedParts);
+    const expectedCount =
+      plannedParts?.length ??
+      Math.max(...parts.map((part) => part.count), parts.length);
+    const complete =
+      record.status === "done" &&
+      expectedCount > 0 &&
+      parts.length >= expectedCount;
+    const status: JobStatus = complete ? "done" : "partial";
+    const saved = parts.length;
+    const message = complete
+      ? record.message ?? `Done — ${saved} part${saved === 1 ? "" : "s"} on device`
+      : `Interrupted after part ${saved}${
+          expectedCount > 0 ? `/${expectedCount}` : ""
+        } — ${saved} saved part${
+          saved === 1 ? "" : "s"
+        } still on device. Re-add the same file to finish the rest.`;
+    const fileLastModified = numberOrNull(record.fileLastModified) ?? 0;
+    restored.push({
+      id: record.id,
+      // The source File cannot survive a reload without copying the whole
+      // file; this placeholder keeps the name until the user re-adds it.
+      file: new File([], record.fileName, { lastModified: fileLastModified }),
+      fileSize: numberOrNull(record.fileSize) ?? 0,
+      fileLastModified,
+      metaDuration: numberOrNull(record.metaDuration),
+      estPcmMb: numberOrNull(record.estPcmMb),
+      sampleRate: numberOrNull(record.sampleRate),
+      channels: numberOrNull(record.channels),
+      hasVideo: Boolean(record.hasVideo),
+      videoCodec:
+        typeof record.videoCodec === "string" ? record.videoCodec : null,
+      gain: numberOrNull(record.gain) ?? 1,
+      status,
+      message,
+      progress: complete ? 1 : numberOrNull(record.progress) ?? 0,
+      outParts: parts,
+      outGain: numberOrNull(record.outGain),
+      plannedParts,
+    });
+  }
+  return restored;
 }
 
 async function storePartOnDevice(
@@ -619,6 +875,18 @@ async function planParts(
   }));
 }
 
+function samePlannedParts(
+  saved: PlannedPart[] | null,
+  current: PlannedPart[],
+): boolean {
+  if (!saved || saved.length !== current.length) return false;
+  return saved.every(
+    (part, index) =>
+      Math.abs(part.start - current[index].start) < 1e-6 &&
+      Math.abs(part.end - current[index].end) < 1e-6,
+  );
+}
+
 export default function AudioAdjusterTool() {
   const jobsRef = useRef<Job[]>([]);
   const outputUrlsRef = useRef<Set<string>>(new Set());
@@ -763,10 +1031,50 @@ export default function AudioAdjusterTool() {
 
   useEffect(() => {
     let alive = true;
-    // The first mount after a page load wipes the previous session's parts.
-    // A tab switch inside the app does not reload, so parts survive it.
-    void initPartsStorage().then((ok) => {
-      if (alive) setStorageAvailable(ok);
+    // A reload in the same tab reopens the parts database and restores stored
+    // parts and partial jobs; a new tab wipes the previous session's parts. A
+    // tab switch inside the app does not reload, so parts survive it.
+    void initPartsStorage().then(async (ok) => {
+      if (!alive) return;
+      setStorageAvailable(ok);
+      if (!ok) return;
+      try {
+        const raw = await loadSessionState(PARTS_SESSION_ID);
+        if (!alive) return;
+        const restored = await restoreSessionJobs(raw);
+        if (!alive) return;
+        // Remove any chunks left behind by a part that was still being written
+        // when the page crashed; only completed parts listed in metadata stay.
+        const keep: Record<string, number[]> = {};
+        for (const job of restored) {
+          keep[job.id] = job.outParts.map((part) => part.index);
+        }
+        try {
+          await pruneSessionChunks(PARTS_SESSION_ID, keep);
+        } catch {
+          /* cleanup is best-effort */
+        }
+        if (!alive || restored.length === 0) return;
+        const currentIds = new Set(jobsRef.current.map((job) => job.id));
+        const fresh = restored.filter((job) => !currentIds.has(job.id));
+        if (fresh.length === 0) return;
+        commit([...fresh, ...jobsRef.current]);
+        const doneCount = fresh.filter((job) => job.status === "done").length;
+        const partialCount = fresh.length - doneCount;
+        const savedParts = fresh.reduce(
+          (sum, job) => sum + job.outParts.length,
+          0,
+        );
+        log(
+          `restored ${fresh.length} export${
+            fresh.length === 1 ? "" : "s"
+          } from device storage (${doneCount} finished, ${partialCount} interrupted, ${savedParts} saved part${
+            savedParts === 1 ? "" : "s"
+          }) — saved parts stay previewable and downloadable; re-add a source file to resume an interrupted export.`,
+        );
+      } catch {
+        /* metadata missing or unreadable — nothing to restore */
+      }
     });
     return () => {
       alive = false;
@@ -790,10 +1098,39 @@ export default function AudioAdjusterTool() {
     log(`queued ${incoming.length} file(s)`);
 
     for (const file of incoming) {
+      // Re-adding the source file that belongs to an interrupted export
+      // reattaches it so pressing Process queue resumes at the next unfinished
+      // part instead of overwriting or re-encoding the saved ones.
+      const resumable = jobsRef.current.find(
+        (job) =>
+          job.status === "partial" &&
+          job.file.name === file.name &&
+          job.fileSize === file.size &&
+          job.fileLastModified === file.lastModified,
+      );
+      if (resumable) {
+        const saved = resumable.outParts.length;
+        log(
+          `${file.name}: reattached the file to the interrupted export — ${saved} saved part${
+            saved === 1 ? "" : "s"
+          } kept on device, press Process queue to continue`,
+        );
+        patch(resumable.id, {
+          file,
+          status: "pending",
+          message: `Ready to resume — ${saved} saved part${
+            saved === 1 ? "" : "s"
+          } on device (gain ${Math.round(resumable.gain * 100)}%)`,
+        });
+        persistJobsSnapshot(jobsRef.current);
+        continue;
+      }
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const job: Job = {
         id,
         file,
+        fileSize: file.size,
+        fileLastModified: file.lastModified,
         metaDuration: null,
         estPcmMb: null,
         sampleRate: null,
@@ -806,6 +1143,7 @@ export default function AudioAdjusterTool() {
         progress: 0,
         outParts: [],
         outGain: null,
+        plannedParts: null,
       };
       commit([...jobsRef.current, job]);
 
@@ -979,7 +1317,24 @@ export default function AudioAdjusterTool() {
 
   const processJob = async (job: Job) => {
     const appliedGain = job.gain;
+    let storedCount = 0;
+    const hasStoredParts = () =>
+      job.outParts.some((part) => part.stored) || storedCount > 0;
+
+    const clearPersistedParts = async () => {
+      if (!hasStoredParts()) return;
+      try {
+        await deleteStoredJob(job.id);
+      } catch {
+        /* no stored chunks to remove */
+      }
+      storedCount = 0;
+      patch(job.id, { outParts: [], outGain: null, plannedParts: null });
+      await persistJobsSnapshot(jobsRef.current);
+    };
+
     if (formatRef.current === "mp3") {
+      await clearPersistedParts();
       await processJobWholeFile(job, appliedGain);
       return;
     }
@@ -989,6 +1344,7 @@ export default function AudioAdjusterTool() {
 
     if (typeof AudioEncoder === "undefined") {
       log(`${job.file.name}: AudioEncoder unavailable — using MP3`);
+      await clearPersistedParts();
       await processJobWholeFile(job, appliedGain, "MP3 fallback");
       return;
     }
@@ -1005,7 +1361,6 @@ export default function AudioAdjusterTool() {
     });
     const createdUrls: string[] = [];
     let storedBytes = 0;
-    let storedCount = 0;
     // Tracks opened in the page itself. The worker parses its own copy of the
     // file, so the page's index is dropped before the part loop (for a
     // multi-hour file it is tens of MB of sample tables) and reopened lazily
@@ -1105,6 +1460,7 @@ export default function AudioAdjusterTool() {
             error,
           )}) — using MP3 fallback`,
         );
+        await clearPersistedParts();
         await processJobWholeFile(job, appliedGain, "MP3 fallback");
         return;
       }
@@ -1156,12 +1512,59 @@ export default function AudioAdjusterTool() {
       // sample tables before the part loop so only the worker holds an index;
       // the fallback reopens them if it is ever used.
       closePageTracks();
-      // Finish the once-per-page-load parts-database wipe before a worker
-      // writes a part, so a slow mount-time wipe can never delete a live part.
+      // Finish reopening (or, for a new tab, wiping) the parts database before
+      // a worker writes a part, so slow mount-time initialization can never
+      // race a live write.
       await initPartsStorage();
+
+      // A job restored after a reload may already have finished parts on
+      // device. Reuse them when the current plan/settings/gain still match;
+      // otherwise discard them and start fresh so gain is never mixed.
+      const existingStored = job.outParts.filter((part) => part.stored);
+      const expectedExtension = videoCodec ? "mp4" : "m4a";
+      const reusable =
+        existingStored.length > 0 &&
+        samePlannedParts(job.plannedParts, parts) &&
+        (job.outGain === null || Math.abs(job.outGain - appliedGain) < 1e-9) &&
+        existingStored.every(
+          (part) =>
+            part.count === parts.length &&
+            part.extension === expectedExtension &&
+            part.keptVideo === Boolean(videoCodec) &&
+            part.index >= 0 &&
+            part.index < parts.length,
+        );
+      const results: OutputPart[] = [];
+      if (existingStored.length > 0) {
+        if (reusable) {
+          results.push(
+            ...existingStored
+              .slice()
+              .sort((a, b) => a.index - b.index)
+              .map((part) => ({ ...part, url: null, stored: true })),
+          );
+          storedCount = results.length;
+          storedBytes = results.reduce((sum, part) => sum + part.size, 0);
+          log(
+            `${job.file.name}: resuming with ${results.length} of ${
+              parts.length
+            } part${
+              parts.length === 1 ? "" : "s"
+            } already saved on device`,
+          );
+        } else {
+          log(
+            `${job.file.name}: saved parts don't match the current settings or gain — discarding them and starting fresh`,
+          );
+          await deleteStoredJob(job.id);
+          patch(job.id, { outParts: [], outGain: null });
+          persistJobsSnapshot(jobsRef.current);
+        }
+      }
 
       patch(job.id, {
         status: "encoding",
+        plannedParts: parts,
         message:
           parts.length === 1
             ? `Encoding AAC-LC (${bitrate / 1000} kbps)${
@@ -1170,15 +1573,28 @@ export default function AudioAdjusterTool() {
             : `Encoding AAC-LC (${bitrate / 1000} kbps) in ${
                 parts.length
               } parts…`,
-        progress: 0,
+        progress: results.length > 0 ? results.length / parts.length : 0,
       });
 
-      const results: OutputPart[] = [];
       let lastProgressAt = 0;
       let lastAudioEnd = 0;
 
       for (let index = 0; index < parts.length; index += 1) {
         const part = parts[index];
+        const partLabel = `${job.file.name}: part ${index + 1}/${parts.length}`;
+        const alreadySaved = results.find((existing) => existing.index === index);
+        if (alreadySaved) {
+          lastAudioEnd = Math.max(
+            lastAudioEnd,
+            part.start + alreadySaved.duration,
+          );
+          patch(job.id, {
+            progress: Math.min(0.999, (index + 1) / parts.length),
+            message: `AAC — part ${index + 1}/${parts.length} already on device…`,
+          });
+          log(`${partLabel} — already saved on device, skipping`);
+          continue;
+        }
         patch(job.id, {
           message: `${
             videoCodec ? "AAC + video copy" : "AAC"
@@ -1189,7 +1605,6 @@ export default function AudioAdjusterTool() {
         // "Started" and milestone lines mean a crash reload leaves the exact
         // progress reached (the tool log is persisted to sessionStorage).
         const partStartLog = performance.now();
-        const partLabel = `${job.file.name}: part ${index + 1}/${parts.length}`;
         log(
           `${partLabel} started (${secondsToClock(
             part.start,
@@ -1229,11 +1644,11 @@ export default function AudioAdjusterTool() {
           }
         };
 
-        // Normally the run's background worker encodes every part: it streams
-        // straight into IndexedDB chunks and the worker is terminated once the
-        // queue finishes, releasing its heap between runs. If a browser cannot
-        // run that path, encode in the page as before (chunked IndexedDB write
-        // when supported, otherwise a RAM buffer / object URL).
+        // Normally the job's background worker encodes every part: it streams
+        // straight into IndexedDB chunks and the worker is terminated when the
+        // file finishes, releasing its heap before the next job. If a browser
+        // cannot run that path, encode in the page as before (chunked
+        // IndexedDB write when supported, otherwise a RAM buffer / object URL).
         const encodeInPage = async (): Promise<PartOutcome> => {
           const pageTracks = await openPageTracks();
           const storedWriter = await openStoredPartWriter(job.id, partSpec);
@@ -1359,6 +1774,16 @@ export default function AudioAdjusterTool() {
           index,
           count: parts.length,
         });
+        // Record each finished part immediately so a crash reload keeps every
+        // part completed so far and the next attempt can skip it.
+        patch(job.id, {
+          outParts: [...results],
+          outGain: appliedGain,
+          plannedParts: parts,
+        });
+        // Wait for the metadata write before moving to the next part, so a
+        // crash at any point during the next part cannot lose this one.
+        await persistJobsSnapshot(jobsRef.current);
         if (usedWorker && index === 0) {
           log(
             `${job.file.name}: background encoder active — one worker for this file, released when it finishes`,
@@ -1415,7 +1840,9 @@ export default function AudioAdjusterTool() {
         progress: 1,
         outParts: results,
         outGain: appliedGain,
+        plannedParts: parts,
       });
+      await persistJobsSnapshot(jobsRef.current);
       const first = results[0];
       if (first && totalBytes <= AUTO_PREVIEW_MAX_BYTES) {
         void showPreview(job, first);
@@ -1434,9 +1861,16 @@ export default function AudioAdjusterTool() {
         URL.revokeObjectURL(url);
         outputUrlsRef.current.delete(url);
       });
-      if (storedCount > 0) {
-        void deleteStoredJob(job.id);
+      if (hasStoredParts()) {
+        try {
+          await deleteStoredJob(job.id);
+        } catch {
+          /* nothing was stored */
+        }
       }
+      storedCount = 0;
+      patch(job.id, { outParts: [], outGain: null, plannedParts: null });
+      persistJobsSnapshot(jobsRef.current);
       const failure = String(error);
       if (/truncated/i.test(failure)) {
         patch(job.id, {
@@ -1537,7 +1971,9 @@ export default function AudioAdjusterTool() {
     const next = gainRef.current;
     commit(
       jobsRef.current.map((job) =>
-        job.status === "pending" ? { ...job, gain: next } : job,
+        job.status === "pending" && job.outParts.length === 0
+          ? { ...job, gain: next }
+          : job,
       ),
     );
     log(`set all pending files to ${Math.round(next * 100)}%`);
@@ -1764,6 +2200,7 @@ export default function AudioAdjusterTool() {
       void deleteStoredJob(job.id);
     }
     commit(jobsRef.current.filter((item) => item.id !== id));
+    persistJobsSnapshot(jobsRef.current);
   };
 
   const clearFinished = () => {
@@ -1771,6 +2208,7 @@ export default function AudioAdjusterTool() {
     for (const job of jobsRef.current) {
       if (
         job.status === "done" ||
+        job.status === "partial" ||
         job.status === "error" ||
         job.status === "skipped"
       ) {
@@ -1781,6 +2219,7 @@ export default function AudioAdjusterTool() {
       }
     }
     commit(keep);
+    persistJobsSnapshot(jobsRef.current);
   };
 
   const probeCodecs = async () => {
@@ -1922,15 +2361,17 @@ export default function AudioAdjusterTool() {
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
-            part length is adjustable above; parts are encoded by one
-            background worker per run that muxes straight into device
-            storage (IndexedDB, in small chunks that are deleted on a page
-            reload), reusing the file's index across the parts of that run
-            and terminating when the queue finishes. Parts are read back one
-            at a time for preview or download — no finished part is ever held
-            whole in RAM, and the encoder's working memory is released between
-            runs. The last part log line before a crash reload stays in the
-            log so you can copy it. The limit below
+            part length is adjustable above; each file is encoded by one
+            background worker that muxes straight into device storage
+            (IndexedDB, in small chunks). The worker is released when the file
+            finishes, and stored parts survive a page reload in the same tab —
+            so after a crash reload the finished parts stay previewable and
+            downloadable, and re-adding the same source file resumes an
+            interrupted export from its next unfinished part. Opening a new tab
+            or pressing Clear finished removes the stored parts. Parts are read
+            back one at a time for preview or download — no finished part is
+            ever held whole in RAM. The last part log line before a crash
+            reload stays in the log so you can copy it. The limit below
             applies only to whole-file decoding — MP3 and the automatic
             fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
             (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
@@ -2109,6 +2550,15 @@ export default function AudioAdjusterTool() {
             >
               Probe codecs
             </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              disabled={running}
+              className={buttonClass}
+              title="Reload the page to start the next long run from a fresh process. Saved parts and the queue are restored after the reload; re-add the source file to encode again."
+            >
+              Reload page
+            </button>
           </div>
 
           {running && backgrounded ? (
@@ -2188,7 +2638,8 @@ export default function AudioAdjusterTool() {
                             ? ` · baked ${Math.round(job.outGain * 100)}%`
                             : ""}
                       </p>
-                      {job.status === "pending" ? (
+                      {job.status === "pending" &&
+                      job.outParts.length === 0 ? (
                         <div className="mt-2 flex items-center gap-2">
                           <input
                             type="range"
@@ -2233,7 +2684,8 @@ export default function AudioAdjusterTool() {
                         className={`mt-1 text-[11px] ${
                           job.status === "error"
                             ? "text-red-300"
-                            : job.status === "skipped"
+                            : job.status === "skipped" ||
+                                job.status === "partial"
                               ? "text-amber-300"
                               : job.status === "done"
                                 ? "text-emerald-300"
@@ -2341,10 +2793,17 @@ export default function AudioAdjusterTool() {
               being skipped; video files split at keyframes. Set Part length to a
               small value to force a quick multi-part run: each finished part is
               streamed straight to device storage and can be previewed or
-              downloaded on its own, and a page refresh clears the stored parts.
-              Starting a new run drops the previous preview. Switch to MP3 to see
-              the whole-file guard skip the same file with its estimated decoded
-              size.
+              downloaded on its own. A page reload in the same tab keeps the
+              stored parts and restores the queue; a new tab clears them. If the
+              tab crashes mid-run, re-add the same source file after the reload
+              to resume from the next unfinished part. After a long run, press{" "}
+              <strong className="text-white/80">Reload page</strong> before the
+              next long run: the saved parts and queue come back, but the next
+              run starts from a fresh browser process instead of accumulating on
+              the previous run&apos;s native memory — re-add the source file to
+              encode again. Starting a new run drops the previous preview.
+              Switch to MP3 to see the whole-file guard skip the same file with
+              its estimated decoded size.
             </li>
             <li>
               Background the app mid-run. Processing pauses, the active timer

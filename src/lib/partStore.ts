@@ -17,9 +17,13 @@
  * to Safari's storage process while a part was read back or written) and made
  * read-back load every chunk into JS memory. Blob values are kept as files on
  * disk by WebKit, and a part read back is just a composite Blob of those
- * chunk Blobs with no byte copies. The first mount of a page load deletes the
- * whole database (`wipePartsDb`), which is what releases the previous
- * session's disk space.
+ * chunk Blobs with no byte copies.
+ *
+ * The session id is remembered in sessionStorage (which survives page reloads
+ * in the same tab, including iOS Safari's automatic reload after a crash). A
+ * new tab or a new session still wipes the whole database; a reload reopens it
+ * and restores the persisted job/part metadata from the `meta` store so
+ * finished parts stay available and an interrupted export can be resumed.
  */
 
 export const PARTS_DB_NAME = "audio-adjuster-parts";
@@ -28,7 +32,8 @@ export const PARTS_DB_NAME = "audio-adjuster-parts";
 export const PARTS_CHUNK_BYTES = 4 * 1024 * 1024;
 
 const CHUNKS_STORE = "chunks";
-const DB_VERSION = 1;
+const META_STORE = "meta";
+const DB_VERSION = 2;
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -65,6 +70,9 @@ export function openPartsDb(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(CHUNKS_STORE)) {
         db.createObjectStore(CHUNKS_STORE);
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE);
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -406,6 +414,83 @@ export async function deleteJobChunks(
   const db = await openPartsDb();
   try {
     await deleteChunks(db, jobRange(sessionId, jobId));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Save the small JSON metadata snapshot for a session (job ids, filenames and
+ * which parts are complete). It lives in the same database as the chunks, so
+ * wiping the database also removes it.
+ */
+export async function saveSessionState(
+  sessionId: string,
+  state: unknown,
+): Promise<void> {
+  const db = await openPartsDb();
+  try {
+    const tx = db.transaction(META_STORE, "readwrite");
+    tx.objectStore(META_STORE).put(state, sessionId);
+    await transactionDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadSessionState(
+  sessionId: string,
+): Promise<unknown | null> {
+  const db = await openPartsDb();
+  try {
+    const tx = db.transaction(META_STORE, "readonly");
+    const value = await requestResult<unknown>(
+      tx.objectStore(META_STORE).get(sessionId),
+    );
+    return value ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Delete chunks that are not referenced by the restored metadata: a part that
+ * was still being written when the page crashed, or chunks from a job whose
+ * metadata was never recorded. Completed parts listed in `keep` survive.
+ */
+export async function pruneSessionChunks(
+  sessionId: string,
+  keep: Record<string, number[]>,
+): Promise<void> {
+  const db = await openPartsDb();
+  try {
+    const readTx = db.transaction(CHUNKS_STORE, "readonly");
+    const keys = await requestResult(
+      readTx
+        .objectStore(CHUNKS_STORE)
+        .getAllKeys(IDBKeyRange.bound([sessionId], [sessionId, []])),
+    );
+    if (keys.length === 0) return;
+    const allowed = new Map<string, Set<number>>();
+    for (const [jobId, indices] of Object.entries(keep)) {
+      allowed.set(jobId, new Set(indices));
+    }
+    const remove = keys.filter((key) => {
+      const [sid, jobId, partIndex] = key as [
+        string,
+        string,
+        number,
+        ...unknown[],
+      ];
+      if (sid !== sessionId) return false;
+      const jobParts = allowed.get(jobId);
+      return !jobParts || !jobParts.has(partIndex);
+    });
+    if (remove.length === 0) return;
+    const writeTx = db.transaction(CHUNKS_STORE, "readwrite");
+    const store = writeTx.objectStore(CHUNKS_STORE);
+    for (const key of remove) store.delete(key);
+    await transactionDone(writeTx);
   } finally {
     db.close();
   }
