@@ -19,11 +19,12 @@
  * disk by WebKit, and a part read back is just a composite Blob of those
  * chunk Blobs with no byte copies.
  *
- * The session id is remembered in sessionStorage (which survives page reloads
- * in the same tab, including iOS Safari's automatic reload after a crash). A
- * new tab or a new session still wipes the whole database; a reload reopens it
- * and restores the persisted job/part metadata from the `meta` store so
- * finished parts stay available and an interrupted export can be resumed.
+ * The active session id is shared through localStorage (falling back to
+ * sessionStorage). A page reload — including iOS Safari's automatic reload
+ * after a crash — and a new tab both reopen the same session, so stored parts
+ * and the queue survive without one tab wiping another tab's saved export.
+ * Older sessions left behind by previous installs are pruned when the database
+ * opens; explicit Remove / Clear finished delete a job's chunks.
  */
 
 export const PARTS_DB_NAME = "audio-adjuster-parts";
@@ -448,6 +449,58 @@ export async function loadSessionState(
       tx.objectStore(META_STORE).get(sessionId),
     );
     return value ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Delete metadata and chunks belonging to any session other than the active
+ * one. The database may contain old session ids from earlier versions or from
+ * a previous browser profile state; those are no longer reachable and would
+ * otherwise keep occupying device storage forever.
+ */
+export async function pruneOtherSessions(
+  activeSessionId: string,
+): Promise<void> {
+  const db = await openPartsDb();
+  try {
+    const tx = db.transaction([CHUNKS_STORE, META_STORE], "readwrite");
+    const done = transactionDone(tx);
+    const meta = tx.objectStore(META_STORE);
+    const chunks = tx.objectStore(CHUNKS_STORE);
+    const pruneMeta = new Promise<void>((resolve, reject) => {
+      const request = meta.openCursor();
+      request.onerror = () =>
+        reject(request.error ?? new Error("metadata prune failed"));
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        if (cursor.key !== activeSessionId) cursor.delete();
+        cursor.continue();
+      };
+    });
+    const pruneChunks = new Promise<void>((resolve, reject) => {
+      const request = chunks.openCursor();
+      request.onerror = () =>
+        reject(request.error ?? new Error("chunk prune failed"));
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = cursor.key;
+        const sessionId = Array.isArray(key) ? key[0] : key;
+        if (sessionId !== activeSessionId) cursor.delete();
+        cursor.continue();
+      };
+    });
+    await Promise.all([pruneMeta, pruneChunks]);
+    await done;
   } finally {
     db.close();
   }

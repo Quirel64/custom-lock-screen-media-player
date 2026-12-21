@@ -20,10 +20,10 @@ import {
   hasPartChunks,
   loadSessionState,
   openPartsDb,
+  pruneOtherSessions,
   pruneSessionChunks,
   readPartBlob,
   saveSessionState,
-  wipePartsDb,
 } from "../lib/partStore";
 import {
   AacWorkerError,
@@ -155,6 +155,7 @@ const DEFAULT_PART_MINUTES = 60;
 // the tab's memory once earlier parts were also retained.
 const MIN_PART_SECONDS = 30;
 const TARGET_PART_BYTES = 96 * 1024 * 1024;
+const MAX_CUSTOM_PARTS = 200;
 // Longest lifetime of the last read-back download URL. The part's chunks stay
 // as disk-backed Blobs, so this is a lightweight reference, but it is still
 // revoked once Safari has had time to save the file.
@@ -201,6 +202,8 @@ interface PartOutcome {
 interface Job {
   id: string;
   file: File;
+  /** False for a job restored from storage until the source file is re-added. */
+  fileAttached: boolean;
   /** Original source identity, kept so a re-added file can resume a partial job. */
   fileSize: number;
   fileLastModified: number;
@@ -210,14 +213,24 @@ interface Job {
   channels: number | null;
   hasVideo: boolean;
   videoCodec: string | null;
+  /** Average video bitrate in bits/s, used for per-part size warnings. */
+  videoBitrate: number | null;
   gain: number;
   status: JobStatus;
   message: string;
   progress: number;
   outParts: OutputPart[];
   outGain: number | null;
+  /**
+   * Explicit custom durations (seconds) for parts 1..N-1; the final part is
+   * always whatever remains of the media. Null means use the global part
+   * length. Frozen once parts are stored; read-only for partial/done jobs.
+   */
+  customDurations: number[] | null;
   /** Boundaries computed for this run, used to validate a resumed job. */
   plannedParts: PlannedPart[] | null;
+  /** Keyframe snap / clamping notices for the frozen plan above. */
+  planNotices: string[] | null;
 }
 
 interface PersistedPart {
@@ -240,18 +253,29 @@ interface PersistedJob {
   channels: number | null;
   hasVideo: boolean;
   videoCodec: string | null;
+  videoBitrate: number | null;
   gain: number;
   status: JobStatus;
   message: string;
   progress: number;
   outParts: PersistedPart[];
   outGain: number | null;
+  customDurations: number[] | null;
   plannedParts: PlannedPart[] | null;
+  planNotices: string[] | null;
 }
 
 interface PersistedSession {
-  version: 1;
+  version: 2;
   jobs: PersistedJob[];
+}
+
+interface PlanPreview {
+  key: string;
+  parts: PlannedPart[];
+  notices: string[];
+  loading?: boolean;
+  error?: string;
 }
 
 interface Preview {
@@ -318,6 +342,178 @@ function secondsToClock(seconds: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+function formatDurationInput(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
+  return secondsToClock(Math.round(seconds));
+}
+
+/**
+ * Parse a part duration box. Accepts `mm:ss`, `h:mm:ss`, and a bare number
+ * (interpreted as minutes, matching the global Part length setting).
+ */
+function parseDurationInput(raw: string): number | null {
+  const text = raw.trim().replace(",", ".");
+  if (!text) return null;
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const minutes = Number(text);
+    if (!Number.isFinite(minutes) || minutes <= 0) return null;
+    return Math.round(minutes * 60);
+  }
+  const pieces = text.split(":");
+  if (pieces.length !== 2 && pieces.length !== 3) return null;
+  if (!pieces.every((piece) => /^\d+(\.\d+)?$/.test(piece.trim()))) {
+    return null;
+  }
+  const numbers = pieces.map((piece) => Number(piece.trim()));
+  const seconds =
+    pieces.length === 2
+      ? numbers[0] * 60 + numbers[1]
+      : numbers[0] * 3600 + numbers[1] * 60 + numbers[2];
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  return Math.round(seconds);
+}
+
+interface CustomSplitRow {
+  index: number;
+  /** Desired start/end based on the entered durations (before keyframe snaps). */
+  start: number;
+  end: number;
+  duration: number;
+  isLast: boolean;
+  error: string | null;
+}
+
+interface CustomSplitCheck {
+  rows: CustomSplitRow[];
+  valid: boolean;
+  error: string | null;
+}
+
+/**
+ * Validate a custom split list. `explicit` holds the editable durations for
+ * parts 1..N-1; the final part is always `duration - sum(explicit)`. Every
+ * part (including the final remainder) must be at least MIN_PART_SECONDS long
+ * and end inside the media duration.
+ */
+function analyzeCustomSplit(
+  duration: number | null,
+  explicit: number[],
+): CustomSplitCheck {
+  const dur =
+    duration !== null && Number.isFinite(duration) && duration > 0
+      ? duration
+      : null;
+  const rows: CustomSplitRow[] = [];
+  let cursor = 0;
+  let firstError: string | null = null;
+  for (let index = 0; index < explicit.length; index += 1) {
+    const raw = explicit[index];
+    const value = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    let error: string | null = null;
+    if (!(raw > 0)) {
+      error = "Enter a positive duration";
+    } else if (raw < MIN_PART_SECONDS - 0.05) {
+      error = `Minimum part length is ${MIN_PART_SECONDS}s`;
+    }
+    if (dur !== null && cursor + value > dur + 0.05) {
+      error = error ?? `Ends past the media duration (${secondsToClock(dur)})`;
+    }
+    if (error && firstError === null) firstError = error;
+    rows.push({
+      index,
+      start: cursor,
+      end: cursor + value,
+      duration: value,
+      isLast: false,
+      error,
+    });
+    cursor += value;
+  }
+  const remainder = dur !== null ? dur - cursor : 0;
+  let lastError: string | null = null;
+  if (dur !== null && remainder <= 0.05) {
+    lastError =
+      cursor > dur + 0.05
+        ? `Parts end ${secondsToClock(
+            cursor - dur,
+          )} past the media duration (${secondsToClock(dur)})`
+        : "No time left for the final part — reduce a part or remove one";
+  } else if (
+    dur !== null &&
+    dur >= MIN_PART_SECONDS - 0.05 &&
+    remainder < MIN_PART_SECONDS - 0.05
+  ) {
+    lastError = `Final part is only ${formatDurationInput(
+      Math.max(0, remainder),
+    )} — minimum is ${MIN_PART_SECONDS}s per part`;
+  }
+  if (lastError && firstError === null) firstError = lastError;
+  rows.push({
+    index: explicit.length,
+    start: cursor,
+    end: dur ?? cursor,
+    duration: Math.max(0, remainder),
+    isLast: true,
+    error: lastError,
+  });
+  return { rows, valid: dur !== null && firstError === null, error: firstError };
+}
+
+function initializeCustomDurations(
+  duration: number,
+  fixedSeconds: number,
+): number[] {
+  if (!(duration > 0) || !(fixedSeconds > 0)) return [];
+  const count = Math.max(
+    1,
+    Math.ceil(Math.max(0, duration - 0.5) / fixedSeconds),
+  );
+  let explicitCount = Math.min(
+    MAX_CUSTOM_PARTS - 1,
+    Math.max(0, count - 1),
+  );
+  // Fixed-length parts may leave a short tail; fold that tail into the final
+  // custom part instead of starting with an invalid split.
+  while (
+    explicitCount > 0 &&
+    duration - explicitCount * fixedSeconds < MIN_PART_SECONDS - 0.05
+  ) {
+    explicitCount -= 1;
+  }
+  return Array<number>(explicitCount).fill(Math.round(fixedSeconds));
+}
+
+function estimatePartBytes(
+  job: Pick<
+    Job,
+    "channels" | "videoBitrate" | "hasVideo" | "videoCodec" | "fileSize" | "metaDuration"
+  >,
+  seconds: number,
+  videoKept: boolean,
+): number {
+  const channels = job.channels ?? 2;
+  const audioBitrate = channels === 1 ? 96_000 : AAC_KBPS * 1000;
+  let bitrate = audioBitrate;
+  if (videoKept) {
+    let videoBitrate = job.videoBitrate;
+    if (
+      (videoBitrate === null || videoBitrate <= 0) &&
+      job.metaDuration &&
+      job.metaDuration > 0 &&
+      job.fileSize > 0
+    ) {
+      // Fall back to the source container bitrate (audio + video) if the
+      // demuxer did not expose a video average bitrate.
+      videoBitrate = Math.max(
+        0,
+        (job.fileSize * 8) / job.metaDuration - audioBitrate,
+      );
+    }
+    bitrate += videoBitrate ?? 0;
+  }
+  return (Math.max(0, seconds) * bitrate) / 8;
+}
+
 function minutesForLimit(mb: number, channels: number | null = 2): number {
   const ch = channels && channels > 0 ? channels : 2;
   return Math.floor(
@@ -351,11 +547,12 @@ function loadPartMinutes(): number {
   return DEFAULT_PART_MINUTES;
 }
 
-// A session id is remembered in sessionStorage for the tab. A brand new tab
-// (no id) gets a fresh session and wipes the previous session's parts. A page
-// reload — including iOS Safari's automatic reload after a crash — keeps the
-// same id, so the stored parts and job metadata stay available. A new tab or
-// explicit Clear still removes them.
+// The active parts session id lives in localStorage (mirrored to
+// sessionStorage, and migrated from older builds that only had the
+// sessionStorage key). That keeps the same session across reloads, iOS crash
+// auto-reloads, and new tabs — opening another tab no longer wipes saved parts.
+// Explicit Remove / Clear finished delete chunks; unreachable old sessions are
+// pruned once when the database opens.
 const PARTS_SESSION_KEY = "audio-adjuster-parts-session-v1";
 
 function createSessionId(): string {
@@ -364,22 +561,35 @@ function createSessionId(): string {
     .slice(2, 8)}`;
 }
 
-function loadPartsSession(): { id: string; resumed: boolean } {
+function loadPartsSession(): string {
+  let existing: string | null = null;
   try {
-    const existing = window.sessionStorage.getItem(PARTS_SESSION_KEY);
-    if (existing) return { id: existing, resumed: true };
-    const id = createSessionId();
-    window.sessionStorage.setItem(PARTS_SESSION_KEY, id);
-    return { id, resumed: false };
+    existing = window.localStorage.getItem(PARTS_SESSION_KEY);
   } catch {
-    /* sessionStorage may be unavailable */
-    return { id: createSessionId(), resumed: false };
+    /* localStorage may be unavailable */
   }
+  if (!existing) {
+    try {
+      existing = window.sessionStorage.getItem(PARTS_SESSION_KEY);
+    } catch {
+      /* sessionStorage may be unavailable */
+    }
+  }
+  const id = existing ?? createSessionId();
+  try {
+    window.localStorage.setItem(PARTS_SESSION_KEY, id);
+  } catch {
+    /* storage may be blocked */
+  }
+  try {
+    window.sessionStorage.setItem(PARTS_SESSION_KEY, id);
+  } catch {
+    /* storage may be blocked */
+  }
+  return id;
 }
 
-const PARTS_SESSION = loadPartsSession();
-const PARTS_SESSION_ID = PARTS_SESSION.id;
-const PARTS_SESSION_RESUMED = PARTS_SESSION.resumed;
+const PARTS_SESSION_ID = loadPartsSession();
 
 let partsStorageReady: Promise<boolean> | null = null;
 
@@ -387,28 +597,34 @@ let partsStorageReady: Promise<boolean> | null = null;
  * Finished parts live in IndexedDB (see partStore.ts) instead of being kept
  * alive as object URLs or written to OPFS. IndexedDB is what the main media
  * player uses for its file blobs: unlike OPFS on iPhone, deleting its database
- * actually returns the disk space. A new session wipes the whole parts
- * database; a reload in the same tab reopens it.
+ * actually returns the disk space. The database is reused across reloads,
+ * crash auto-reloads and new tabs; stale sessions from older builds are pruned.
  */
 function initPartsStorage(): Promise<boolean> {
   if (partsStorageReady) return partsStorageReady;
-  partsStorageReady = (
-    PARTS_SESSION_RESUMED
-      ? openPartsDb().then((db) => {
-          db.close();
-          return true;
-        })
-      : wipePartsDb()
-  ).catch(() => false);
+  partsStorageReady = (async () => {
+    const db = await openPartsDb();
+    db.close();
+    try {
+      await pruneOtherSessions(PARTS_SESSION_ID);
+    } catch {
+      /* pruning old sessions is best-effort */
+    }
+    return true;
+  })().catch(() => false);
   return partsStorageReady;
 }
 
 /** Small JSON metadata written to the same IndexedDB as the part chunks. */
 function serializeJobs(jobs: Job[]): PersistedSession {
   return {
-    version: 1,
+    version: 2,
     jobs: jobs
-      .filter((job) => job.outParts.some((part) => part.stored))
+      .filter(
+        (job) =>
+          job.outParts.some((part) => part.stored) ||
+          job.customDurations !== null,
+      )
       .map((job) => ({
         id: job.id,
         fileName: job.file.name,
@@ -420,6 +636,7 @@ function serializeJobs(jobs: Job[]): PersistedSession {
         channels: job.channels,
         hasVideo: job.hasVideo,
         videoCodec: job.videoCodec,
+        videoBitrate: job.videoBitrate,
         gain: job.gain,
         status: job.status,
         message: job.message,
@@ -435,9 +652,13 @@ function serializeJobs(jobs: Job[]): PersistedSession {
             keptVideo: part.keptVideo,
           })),
         outGain: job.outGain,
+        customDurations: job.customDurations
+          ? [...job.customDurations]
+          : null,
         plannedParts: job.plannedParts
           ? job.plannedParts.map(({ start, end }) => ({ start, end }))
           : null,
+        planNotices: job.planNotices ? [...job.planNotices] : null,
       })),
   };
 }
@@ -481,6 +702,44 @@ function parsePlannedParts(value: unknown): PlannedPart[] | null {
 
 function numberOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseCustomDurations(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  const durations: number[] = [];
+  for (const item of value.slice(0, MAX_CUSTOM_PARTS - 1)) {
+    if (typeof item !== "number" || !Number.isFinite(item) || item <= 0) {
+      continue;
+    }
+    durations.push(item);
+  }
+  return durations;
+}
+
+function parseStringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const lines = value.filter((item): item is string => typeof item === "string");
+  return lines.length > 0 ? lines : null;
+}
+
+function isSplitLocked(job: Job, running: boolean): boolean {
+  return (
+    running ||
+    job.status !== "pending" ||
+    job.outParts.length > 0 ||
+    job.plannedParts !== null
+  );
+}
+
+function customPlanPreviewKey(job: Job, videoKeyframes: boolean): string {
+  return [
+    job.id,
+    job.fileSize,
+    job.fileLastModified,
+    job.metaDuration ?? "",
+    job.customDurations ? job.customDurations.join(",") : "",
+    videoKeyframes ? "v" : "a",
+  ].join("|");
 }
 
 /**
@@ -535,7 +794,39 @@ async function restoreSessionJobs(raw: unknown): Promise<Job[]> {
         count: part.count,
       });
     }
-    if (parts.length === 0) continue;
+    const customDurations = parseCustomDurations(record.customDurations);
+    const fileLastModified = numberOrNull(record.fileLastModified) ?? 0;
+    if (parts.length === 0) {
+      // Keep saved split drafts (no encoded chunks yet) across a reload too;
+      // the source file is re-attached when the user picks it again.
+      if (customDurations === null) continue;
+      restored.push({
+        id: record.id,
+        file: new File([], record.fileName, { lastModified: fileLastModified }),
+        fileAttached: false,
+        fileSize: numberOrNull(record.fileSize) ?? 0,
+        fileLastModified,
+        metaDuration: numberOrNull(record.metaDuration),
+        estPcmMb: numberOrNull(record.estPcmMb),
+        sampleRate: numberOrNull(record.sampleRate),
+        channels: numberOrNull(record.channels),
+        hasVideo: Boolean(record.hasVideo),
+        videoCodec:
+          typeof record.videoCodec === "string" ? record.videoCodec : null,
+        videoBitrate: numberOrNull(record.videoBitrate),
+        gain: numberOrNull(record.gain) ?? 1,
+        status: "pending",
+        message:
+          "Split draft saved — re-add the original source file to process it.",
+        progress: 0,
+        outParts: [],
+        outGain: null,
+        customDurations,
+        plannedParts: null,
+        planNotices: null,
+      });
+      continue;
+    }
     parts.sort((a, b) => a.index - b.index);
     const plannedParts = parsePlannedParts(record.plannedParts);
     const expectedCount =
@@ -554,12 +845,12 @@ async function restoreSessionJobs(raw: unknown): Promise<Job[]> {
         } — ${saved} saved part${
           saved === 1 ? "" : "s"
         } still on device. Re-add the same file to finish the rest.`;
-    const fileLastModified = numberOrNull(record.fileLastModified) ?? 0;
     restored.push({
       id: record.id,
       // The source File cannot survive a reload without copying the whole
       // file; this placeholder keeps the name until the user re-adds it.
       file: new File([], record.fileName, { lastModified: fileLastModified }),
+      fileAttached: false,
       fileSize: numberOrNull(record.fileSize) ?? 0,
       fileLastModified,
       metaDuration: numberOrNull(record.metaDuration),
@@ -569,13 +860,16 @@ async function restoreSessionJobs(raw: unknown): Promise<Job[]> {
       hasVideo: Boolean(record.hasVideo),
       videoCodec:
         typeof record.videoCodec === "string" ? record.videoCodec : null,
+      videoBitrate: numberOrNull(record.videoBitrate),
       gain: numberOrNull(record.gain) ?? 1,
       status,
       message,
       progress: complete ? 1 : numberOrNull(record.progress) ?? 0,
       outParts: parts,
       outGain: numberOrNull(record.outGain),
+      customDurations,
       plannedParts,
+      planNotices: parseStringArray(record.planNotices),
     });
   }
   return restored;
@@ -703,6 +997,7 @@ interface MediaInfo {
   hasVideo: boolean;
   hasAudio: boolean;
   videoCodec: string | null;
+  videoBitrate: number | null;
   sampleRate: number | null;
   channels: number | null;
 }
@@ -720,6 +1015,15 @@ async function probeMedia(file: File): Promise<MediaInfo> {
     const audioTrack = await input.getPrimaryAudioTrack();
     let sampleRate: number | null = null;
     let channels: number | null = null;
+    let videoBitrate: number | null = null;
+    if (videoTrack) {
+      try {
+        const bitrate = await videoTrack.getAverageBitrate();
+        if (bitrate && bitrate > 0) videoBitrate = bitrate;
+      } catch {
+        /* fall back to container bitrate for size estimates */
+      }
+    }
     if (audioTrack) {
       try {
         sampleRate = await audioTrack.getSampleRate();
@@ -737,6 +1041,7 @@ async function probeMedia(file: File): Promise<MediaInfo> {
       hasVideo: Boolean(videoTrack),
       hasAudio: Boolean(audioTrack),
       videoCodec: videoTrack ? await videoTrack.getCodec() : null,
+      videoBitrate,
       sampleRate,
       channels,
     };
@@ -802,89 +1107,262 @@ async function encodeMp3(
 
 type WakeLock = { release: () => Promise<void> };
 
-/**
- * Split the input into output parts. Audio-only files use fixed boundaries;
- * video files use keyframes so every copied video packet can be decoded from
- * the start of its part. Parts bound the compressed output blob, not the
- * decoder: audio streaming keeps decoded memory flat inside every part.
- */
-async function planParts(
-  duration: number,
-  videoTrack: InputVideoTrack | null,
-  targetSeconds: number,
-): Promise<PlannedPart[]> {
-  if (!(duration > 0)) return [{ start: 0, end: 0 }];
-  const requested = Math.max(1, targetSeconds);
-
-  const boundaries = [0];
-  if (videoTrack) {
-    // Parts are bounded by both time and compressed bytes. A high-bitrate
-    // video would otherwise produce a multi-gigabyte single part, which the
-    // in-memory mux target cannot hold on a phone.
-    let maxPartSeconds = requested;
-    try {
-      const videoBitrate = await videoTrack.getAverageBitrate();
-      if (videoBitrate && videoBitrate > 0) {
-        const bytesPerSecond =
-          videoBitrate / 8 + (AAC_KBPS * 1000) / 8;
-        maxPartSeconds = Math.min(
-          requested,
-          Math.max(MIN_PART_SECONDS, TARGET_PART_BYTES / bytesPerSecond),
-        );
-      }
-    } catch {
-      /* no bitrate metadata — fall back to the duration cap */
-    }
-
-    const sink = new EncodedPacketSink(videoTrack);
-    let cursor = 0;
-    while (cursor + maxPartSeconds < duration - 1) {
-      const target = cursor + maxPartSeconds;
-      const keyPacket = await sink.getKeyPacket(target, { metadataOnly: true });
-      let candidate: number | null = null;
-      if (keyPacket && keyPacket.timestamp > cursor + MIN_PART_SECONDS) {
-        candidate = keyPacket.timestamp;
-      } else if (keyPacket) {
-        const next = await sink.getNextKeyPacket(keyPacket, {
-          metadataOnly: true,
-        });
-        if (next && next.timestamp > cursor + MIN_PART_SECONDS) {
-          candidate = next.timestamp;
-        }
-      }
-      if (candidate === null || candidate >= duration - 0.5) break;
-      boundaries.push(candidate);
-      cursor = candidate;
-    }
-  } else {
-    // No video to keep: arbitrary audio boundaries are fine, so the chosen
-    // part length is exact.
-    for (
-      let boundary = requested;
-      boundary < duration - 0.5;
-      boundary += requested
-    ) {
-      boundaries.push(boundary);
-    }
-  }
-
-  boundaries.push(duration);
-  return boundaries.slice(0, -1).map((start, index) => ({
-    start,
-    end: boundaries[index + 1],
-  }));
+interface PlanOptions {
+  duration: number;
+  videoTrack: InputVideoTrack | null;
+  /** Fixed part length in seconds (global mode). Ignored for custom splits. */
+  targetSeconds?: number;
+  /** Explicit custom durations for parts 1..N-1; final part is remainder. */
+  customDurations?: number[] | null;
 }
 
-function samePlannedParts(
-  saved: PlannedPart[] | null,
-  current: PlannedPart[],
-): boolean {
-  if (!saved || saved.length !== current.length) return false;
-  return saved.every(
-    (part, index) =>
-      Math.abs(part.start - current[index].start) < 1e-6 &&
-      Math.abs(part.end - current[index].end) < 1e-6,
-  );
+interface PlanResult {
+  parts: PlannedPart[];
+  notices: string[];
+}
+
+const PLAN_EPS = 0.05;
+
+function snapNotice(label: string, target: number, candidate: number): string {
+  const delta = candidate - target;
+  const sign = delta > 0 ? "+" : "-";
+  return `${label} ${secondsToClock(target)} snapped to keyframe ${secondsToClock(
+    candidate,
+  )} (${sign}${Math.abs(delta).toFixed(1)}s)`;
+}
+
+/**
+ * Split the input into output parts. Audio-only files use exact boundaries;
+ * video files use keyframes so every copied video packet can be decoded from
+ * the start of its part. Custom splits use their explicit durations (no 96 MB
+ * automatic cap — the UI warns instead). Parts bound the compressed output
+ * blob, not the decoder: audio streaming keeps decoded memory flat inside
+ * every part.
+ */
+async function planParts(options: PlanOptions): Promise<PlanResult> {
+  const { duration, videoTrack } = options;
+  if (!(duration > 0)) {
+    return { parts: [{ start: 0, end: 0 }], notices: [] };
+  }
+  const boundaries = [0];
+  const notices: string[] = [];
+  const sink = videoTrack ? new EncodedPacketSink(videoTrack) : null;
+  const custom = options.customDurations ?? null;
+
+  if (custom !== null) {
+    let cursor = 0;
+    for (let index = 0; index < custom.length; index += 1) {
+      const raw = custom[index];
+      const requested = Number.isFinite(raw) && raw > 0 ? raw : 0;
+      if (!(requested > 0)) {
+        notices.push(`Part ${index + 1} has no valid duration — skipped`);
+        continue;
+      }
+      const target = cursor + requested;
+      if (target >= duration - PLAN_EPS) {
+        if (target > duration + PLAN_EPS) {
+          notices.push(
+            `Part ${index + 1} end ${secondsToClock(
+              target,
+            )} is past the media duration ${secondsToClock(
+              duration,
+            )} — clamped to ${secondsToClock(
+              duration,
+            )} (remaining media stays the final part)`,
+          );
+        } else {
+          notices.push(
+            `Part ${index + 1} reaches the end at ${secondsToClock(
+              target,
+            )} — no final part remains, merged into the previous part`,
+          );
+        }
+        break;
+      }
+      if (sink) {
+        const keyPacket = await sink.getKeyPacket(target, {
+          metadataOnly: true,
+        });
+        let candidate: number | null = null;
+        if (
+          keyPacket &&
+          keyPacket.timestamp >= cursor + MIN_PART_SECONDS - PLAN_EPS &&
+          duration - keyPacket.timestamp >= MIN_PART_SECONDS - PLAN_EPS
+        ) {
+          candidate = keyPacket.timestamp;
+        } else if (keyPacket) {
+          const next = await sink.getNextKeyPacket(keyPacket, {
+            metadataOnly: true,
+          });
+          if (
+            next &&
+            next.timestamp >= cursor + MIN_PART_SECONDS - PLAN_EPS &&
+            duration - next.timestamp >= MIN_PART_SECONDS - PLAN_EPS
+          ) {
+            candidate = next.timestamp;
+          }
+        }
+        if (candidate === null) {
+          notices.push(
+            `Part ${index + 1} split ${secondsToClock(
+              target,
+            )} skipped — no usable keyframe at least ${MIN_PART_SECONDS}s after ${secondsToClock(
+              cursor,
+            )} that leaves a final part of at least ${MIN_PART_SECONDS}s`,
+          );
+          break;
+        }
+        if (Math.abs(candidate - target) > PLAN_EPS) {
+          notices.push(snapNotice(`Part ${index + 1} split`, target, candidate));
+        }
+        boundaries.push(candidate);
+        cursor = candidate;
+      } else {
+        if (requested < MIN_PART_SECONDS - PLAN_EPS) {
+          notices.push(
+            `Part ${index + 1} duration ${secondsToClock(
+              requested,
+            )} skipped — minimum part length is ${MIN_PART_SECONDS}s`,
+          );
+          continue;
+        }
+        if (duration - target < MIN_PART_SECONDS - PLAN_EPS) {
+          notices.push(
+            `Part ${index + 1} split ${secondsToClock(
+              target,
+            )} skipped — the final part would be shorter than ${MIN_PART_SECONDS}s`,
+          );
+          break;
+        }
+        boundaries.push(target);
+        cursor = target;
+      }
+    }
+    const last = boundaries[boundaries.length - 1];
+    if (duration - last > PLAN_EPS) boundaries.push(duration);
+    else boundaries[boundaries.length - 1] = duration;
+  } else {
+    const requested = Math.max(1, options.targetSeconds ?? 3600);
+    if (videoTrack && sink) {
+      // Parts are bounded by both time and compressed bytes. A high-bitrate
+      // video would otherwise produce a multi-gigabyte single part, which the
+      // mux target cannot hold on a phone. Custom splits skip this cap and
+      // only show an estimated-size warning in the UI.
+      let maxPartSeconds = requested;
+      try {
+        const videoBitrate = await videoTrack.getAverageBitrate();
+        if (videoBitrate && videoBitrate > 0) {
+          const bytesPerSecond =
+            videoBitrate / 8 + (AAC_KBPS * 1000) / 8;
+          maxPartSeconds = Math.min(
+            requested,
+            Math.max(MIN_PART_SECONDS, TARGET_PART_BYTES / bytesPerSecond),
+          );
+        }
+      } catch {
+        /* no bitrate metadata — fall back to the duration cap */
+      }
+
+      let cursor = 0;
+      while (cursor + maxPartSeconds < duration - 1) {
+        const target = cursor + maxPartSeconds;
+        const keyPacket = await sink.getKeyPacket(target, {
+          metadataOnly: true,
+        });
+        let candidate: number | null = null;
+        if (keyPacket && keyPacket.timestamp > cursor + MIN_PART_SECONDS) {
+          candidate = keyPacket.timestamp;
+        } else if (keyPacket) {
+          const next = await sink.getNextKeyPacket(keyPacket, {
+            metadataOnly: true,
+          });
+          if (next && next.timestamp > cursor + MIN_PART_SECONDS) {
+            candidate = next.timestamp;
+          }
+        }
+        if (candidate === null || candidate >= duration - 0.5) break;
+        boundaries.push(candidate);
+        cursor = candidate;
+      }
+    } else {
+      // No video to keep: arbitrary audio boundaries are fine, so the chosen
+      // part length is exact.
+      for (
+        let boundary = requested;
+        boundary < duration - 0.5;
+        boundary += requested
+      ) {
+        boundaries.push(boundary);
+      }
+    }
+    boundaries.push(duration);
+  }
+
+  return {
+    parts: boundaries.slice(0, -1).map((start, index) => ({
+      start,
+      end: boundaries[index + 1],
+    })),
+    notices,
+  };
+}
+
+/**
+ * Compute a preview of keyframe snapping for a pending custom-split video job
+ * without touching persisted storage. Audio-only/track-dropped jobs resolve
+ * exactly without opening the file.
+ */
+async function previewCustomPlan(
+  file: File,
+  duration: number,
+  customDurations: number[],
+  useVideoKeyframes: boolean,
+): Promise<PlanResult> {
+  if (!useVideoKeyframes) {
+    return planParts({ duration, videoTrack: null, customDurations });
+  }
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(file),
+  });
+  try {
+    if (!(await input.canRead())) {
+      return planParts({ duration, videoTrack: null, customDurations });
+    }
+    let videoTrack: InputVideoTrack | null = null;
+    try {
+      videoTrack = await input.getPrimaryVideoTrack();
+    } catch {
+      videoTrack = null;
+    }
+    return await planParts({
+      duration,
+      videoTrack,
+      customDurations,
+    });
+  } finally {
+    input.dispose();
+  }
+}
+
+function validSavedPlan(
+  plan: PlannedPart[] | null,
+  duration: number,
+): plan is PlannedPart[] {
+  if (!plan || plan.length === 0) return false;
+  let cursor = 0;
+  for (const part of plan) {
+    if (
+      !Number.isFinite(part.start) ||
+      !Number.isFinite(part.end) ||
+      part.end <= part.start + 0.1
+    ) {
+      return false;
+    }
+    if (Math.abs(part.start - cursor) > 1) return false;
+    cursor = part.end;
+  }
+  return Math.abs(cursor - duration) <= 2;
 }
 
 export default function AudioAdjusterTool() {
@@ -929,6 +1407,16 @@ export default function AudioAdjusterTool() {
   );
   const [preview, setPreview] = useState<Preview | null>(null);
   const [logs, setLogs] = useState<string[]>(() => loadPersistedLogs());
+  // In-progress text for the per-part mm:ss boxes, keyed by job id. Edits are
+  // committed on blur/Enter (and saved to device storage immediately).
+  const [durationDrafts, setDurationDrafts] = useState<Record<string, string[]>>(
+    {},
+  );
+  const [splitHints, setSplitHints] = useState<Record<string, string>>({});
+  const [planPreviews, setPlanPreviews] = useState<Record<string, PlanPreview>>(
+    {},
+  );
+  const planPreviewRequestedRef = useRef<Record<string, string>>({});
 
   const log = (message: string) => {
     const line = `[${new Date().toLocaleTimeString()}] ${message}`;
@@ -1031,9 +1519,10 @@ export default function AudioAdjusterTool() {
 
   useEffect(() => {
     let alive = true;
-    // A reload in the same tab reopens the parts database and restores stored
-    // parts and partial jobs; a new tab wipes the previous session's parts. A
-    // tab switch inside the app does not reload, so parts survive it.
+    // A reload (or a new tab sharing the same localStorage session id)
+    // reopens the parts database and restores stored parts, split drafts, and
+    // partial jobs. A tab switch inside the app does not reload, so parts
+    // survive it too.
     void initPartsStorage().then(async (ok) => {
       if (!alive) return;
       setStorageAvailable(ok);
@@ -1092,35 +1581,116 @@ export default function AudioAdjusterTool() {
     };
   }, []);
 
+  // Preview keyframe snapping for pending custom-split video jobs. A cache key
+  // prevents recomputing while the same queue still has progress updates.
+  useEffect(() => {
+    for (const job of jobs) {
+      if (
+        job.status !== "pending" ||
+        !job.fileAttached ||
+        job.customDurations === null ||
+        job.metaDuration === null ||
+        !(job.metaDuration > 0)
+      ) {
+        continue;
+      }
+      if (!analyzeCustomSplit(job.metaDuration, job.customDurations).valid) {
+        continue;
+      }
+      const videoKeyframes =
+        format === "aac" &&
+        keepVideo &&
+        job.hasVideo &&
+        isKeepableVideoCodec(job.videoCodec);
+      const key = customPlanPreviewKey(job, videoKeyframes);
+      if (planPreviewRequestedRef.current[job.id] === key) continue;
+      planPreviewRequestedRef.current[job.id] = key;
+      const custom = [...job.customDurations];
+      const duration = job.metaDuration;
+      if (videoKeyframes) {
+        setPlanPreviews((prev) => ({
+          ...prev,
+          [job.id]: { key, parts: [], notices: [], loading: true },
+        }));
+        void previewCustomPlan(job.file, duration, custom, true)
+          .then((result) => {
+            setPlanPreviews((prev) => ({
+              ...prev,
+              [job.id]: {
+                key,
+                parts: result.parts,
+                notices: result.notices,
+              },
+            }));
+          })
+          .catch((error) => {
+            setPlanPreviews((prev) => ({
+              ...prev,
+              [job.id]: {
+                key,
+                parts: [],
+                notices: [],
+                error: `Could not preview keyframe snapping: ${String(error)}`,
+              },
+            }));
+          });
+      } else {
+        void planParts({ duration, videoTrack: null, customDurations: custom })
+          .then((result) => {
+            setPlanPreviews((prev) => ({
+              ...prev,
+              [job.id]: {
+                key,
+                parts: result.parts,
+                notices: result.notices,
+              },
+            }));
+          })
+          .catch(() => {
+            /* audio-only preview cannot fail in practice */
+          });
+      }
+    }
+  }, [jobs, format, keepVideo]);
+
   const addFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     const incoming = Array.from(fileList);
     log(`queued ${incoming.length} file(s)`);
 
     for (const file of incoming) {
-      // Re-adding the source file that belongs to an interrupted export
-      // reattaches it so pressing Process queue resumes at the next unfinished
-      // part instead of overwriting or re-encoding the saved ones.
+      // Re-adding the source file that belongs to an interrupted export or a
+      // saved split draft reattaches it so pressing Process queue resumes at
+      // the next unfinished part instead of overwriting saved work.
       const resumable = jobsRef.current.find(
         (job) =>
-          job.status === "partial" &&
+          !job.fileAttached &&
+          (job.status === "partial" || job.status === "pending") &&
           job.file.name === file.name &&
           job.fileSize === file.size &&
           job.fileLastModified === file.lastModified,
       );
       if (resumable) {
         const saved = resumable.outParts.length;
+        const hasStored = resumable.outParts.some((part) => part.stored);
         log(
-          `${file.name}: reattached the file to the interrupted export — ${saved} saved part${
-            saved === 1 ? "" : "s"
-          } kept on device, press Process queue to continue`,
+          hasStored
+            ? `${file.name}: reattached the file to the interrupted export — ${saved} saved part${
+                saved === 1 ? "" : "s"
+              } kept on device, press Process queue to continue`
+            : `${file.name}: reattached the source file to the saved split draft — press Process queue to encode it`,
         );
         patch(resumable.id, {
           file,
+          fileAttached: true,
           status: "pending",
-          message: `Ready to resume — ${saved} saved part${
-            saved === 1 ? "" : "s"
-          } on device (gain ${Math.round(resumable.gain * 100)}%)`,
+          message: hasStored
+            ? `Ready to resume — ${saved} saved part${
+                saved === 1 ? "" : "s"
+              } on device (gain ${Math.round(resumable.gain * 100)}%)`
+            : `Ready — source file re-added; saved split settings kept (gain ${Math.round(
+                resumable.gain * 100,
+              )}%)`,
         });
         persistJobsSnapshot(jobsRef.current);
         continue;
@@ -1129,6 +1699,7 @@ export default function AudioAdjusterTool() {
       const job: Job = {
         id,
         file,
+        fileAttached: true,
         fileSize: file.size,
         fileLastModified: file.lastModified,
         metaDuration: null,
@@ -1137,13 +1708,16 @@ export default function AudioAdjusterTool() {
         channels: null,
         hasVideo: false,
         videoCodec: null,
+        videoBitrate: null,
         gain: gainRef.current,
         status: "pending",
         message: "Reading metadata…",
         progress: 0,
         outParts: [],
         outGain: null,
+        customDurations: null,
         plannedParts: null,
+        planNotices: null,
       };
       commit([...jobsRef.current, job]);
 
@@ -1162,6 +1736,7 @@ export default function AudioAdjusterTool() {
           channels: info.channels,
           hasVideo: info.hasVideo,
           videoCodec: info.videoCodec,
+          videoBitrate: info.videoBitrate,
           status: info.hasAudio ? (tooBig ? "skipped" : "pending") : "error",
           message: !info.hasAudio
             ? "No audio track — nothing to adjust."
@@ -1174,6 +1749,10 @@ export default function AudioAdjusterTool() {
                 )} min at ${info.channels ?? 2} ch) whole-file decode limit.`
               : "Ready",
         });
+        const latest = jobsRef.current.find((item) => item.id === id);
+        if (latest && latest.customDurations !== null) {
+          persistJobsSnapshot(jobsRef.current);
+        }
         log(
           `${file.name}: ${secondsToClock(info.duration)}, ${describeSourceAudio(
             info.sampleRate,
@@ -1315,7 +1894,13 @@ export default function AudioAdjusterTool() {
     }
   };
 
-  const processJob = async (job: Job) => {
+  interface ProcessPlanSnapshot {
+    customDurations: number[] | null;
+    targetSeconds: number;
+    partMinutes: number;
+  }
+
+  const processJob = async (job: Job, planSnapshot: ProcessPlanSnapshot) => {
     const appliedGain = job.gain;
     let storedCount = 0;
     const hasStoredParts = () =>
@@ -1329,7 +1914,12 @@ export default function AudioAdjusterTool() {
         /* no stored chunks to remove */
       }
       storedCount = 0;
-      patch(job.id, { outParts: [], outGain: null, plannedParts: null });
+      patch(job.id, {
+        outParts: [],
+        outGain: null,
+        plannedParts: null,
+        planNotices: null,
+      });
       await persistJobsSnapshot(jobsRef.current);
     };
 
@@ -1497,74 +2087,103 @@ export default function AudioAdjusterTool() {
       }
       const duration = Math.max(containerDuration, audioDuration);
       if (!(duration > 0)) throw new Error("no media duration");
-      const parts = await planParts(
-        duration,
-        videoCodec ? videoTrack : null,
-        partMinutesRef.current * 60,
-      );
-      log(
-        `${job.file.name}: streaming ${parts.length} part${
-          parts.length === 1 ? "" : "s"
-        }${videoCodec ? " (video split at keyframes)" : ""}`,
-      );
-      // Everything the page needs from the demuxer is now known (tracks,
-      // codec config, duration, keyframe boundaries). Drop the page's parsed
-      // sample tables before the part loop so only the worker holds an index;
-      // the fallback reopens them if it is ever used.
-      closePageTracks();
-      // Finish reopening (or, for a new tab, wiping) the parts database before
-      // a worker writes a part, so slow mount-time initialization can never
-      // race a live write.
-      await initPartsStorage();
 
-      // A job restored after a reload may already have finished parts on
-      // device. Reuse them when the current plan/settings/gain still match;
-      // otherwise discard them and start fresh so gain is never mixed.
       const existingStored = job.outParts.filter((part) => part.stored);
       const expectedExtension = videoCodec ? "mp4" : "m4a";
-      const reusable =
+      const savedPlan = job.plannedParts;
+      const settingsMatchStored =
         existingStored.length > 0 &&
-        samePlannedParts(job.plannedParts, parts) &&
-        (job.outGain === null || Math.abs(job.outGain - appliedGain) < 1e-9) &&
+        (job.outGain === null ||
+          Math.abs(job.outGain - appliedGain) < 1e-9) &&
         existingStored.every(
           (part) =>
-            part.count === parts.length &&
             part.extension === expectedExtension &&
             part.keptVideo === Boolean(videoCodec) &&
             part.index >= 0 &&
-            part.index < parts.length,
+            part.count === (savedPlan ? savedPlan.length : part.count),
         );
-      const results: OutputPart[] = [];
-      if (existingStored.length > 0) {
-        if (reusable) {
-          results.push(
-            ...existingStored
-              .slice()
-              .sort((a, b) => a.index - b.index)
-              .map((part) => ({ ...part, url: null, stored: true })),
-          );
-          storedCount = results.length;
-          storedBytes = results.reduce((sum, part) => sum + part.size, 0);
+      const reuseSavedPlan =
+        settingsMatchStored &&
+        validSavedPlan(savedPlan, duration) &&
+        existingStored.every(
+          (part) => part.index >= 0 && part.index < savedPlan.length,
+        );
+
+      let parts: PlannedPart[];
+      let planNotices: string[];
+      if (reuseSavedPlan) {
+        // A resumed export continues from its frozen saved plan, regardless of
+        // later global/custom split edits. Changing the split requires
+        // removing the stored parts first.
+        parts = savedPlan.map(({ start, end }) => ({ start, end }));
+        planNotices = job.planNotices ? [...job.planNotices] : [];
+        log(
+          `${job.file.name}: resuming with the saved split plan (${parts.length} part${
+            parts.length === 1 ? "" : "s"
+          }${
+            job.customDurations !== null ? ", custom split locked" : ""
+          })`,
+        );
+      } else {
+        if (existingStored.length > 0) {
           log(
-            `${job.file.name}: resuming with ${results.length} of ${
-              parts.length
-            } part${
-              parts.length === 1 ? "" : "s"
-            } already saved on device`,
-          );
-        } else {
-          log(
-            `${job.file.name}: saved parts don't match the current settings or gain — discarding them and starting fresh`,
+            `${job.file.name}: saved parts don't match the current split, settings or gain — discarding them and starting fresh`,
           );
           await deleteStoredJob(job.id);
           patch(job.id, { outParts: [], outGain: null });
           persistJobsSnapshot(jobsRef.current);
         }
+        const planned = await planParts({
+          duration,
+          videoTrack: videoCodec ? videoTrack : null,
+          targetSeconds: planSnapshot.targetSeconds,
+          customDurations: planSnapshot.customDurations,
+        });
+        parts = planned.parts;
+        planNotices = planned.notices;
+      }
+      log(
+        `${job.file.name}: streaming ${parts.length} part${
+          parts.length === 1 ? "" : "s"
+        }${
+          planSnapshot.customDurations !== null && !reuseSavedPlan
+            ? " (custom split)"
+            : ""
+        }${videoCodec ? " (video split at keyframes)" : ""}`,
+      );
+      planNotices.forEach((notice) => log(`${job.file.name}: ${notice}`));
+      // Everything the page needs from the demuxer is now known (tracks,
+      // codec config, duration, keyframe boundaries). Drop the page's parsed
+      // sample tables before the part loop so only the worker holds an index;
+      // the fallback reopens them if it is ever used.
+      closePageTracks();
+      // Finish opening the parts database before a worker writes a part, so
+      // slow mount-time initialization can never race a live write.
+      await initPartsStorage();
+
+      const results: OutputPart[] = [];
+      if (reuseSavedPlan) {
+        results.push(
+          ...existingStored
+            .slice()
+            .sort((a, b) => a.index - b.index)
+            .map((part) => ({ ...part, url: null, stored: true })),
+        );
+        storedCount = results.length;
+        storedBytes = results.reduce((sum, part) => sum + part.size, 0);
+        log(
+          `${job.file.name}: resuming with ${results.length} of ${
+            parts.length
+          } part${
+            parts.length === 1 ? "" : "s"
+          } already saved on device`,
+        );
       }
 
       patch(job.id, {
         status: "encoding",
         plannedParts: parts,
+        planNotices,
         message:
           parts.length === 1
             ? `Encoding AAC-LC (${bitrate / 1000} kbps)${
@@ -1780,6 +2399,7 @@ export default function AudioAdjusterTool() {
           outParts: [...results],
           outGain: appliedGain,
           plannedParts: parts,
+          planNotices,
         });
         // Wait for the metadata write before moving to the next part, so a
         // crash at any point during the next part cannot lose this one.
@@ -1841,6 +2461,7 @@ export default function AudioAdjusterTool() {
         outParts: results,
         outGain: appliedGain,
         plannedParts: parts,
+        planNotices,
       });
       await persistJobsSnapshot(jobsRef.current);
       const first = results[0];
@@ -1869,7 +2490,12 @@ export default function AudioAdjusterTool() {
         }
       }
       storedCount = 0;
-      patch(job.id, { outParts: [], outGain: null, plannedParts: null });
+      patch(job.id, {
+        outParts: [],
+        outGain: null,
+        plannedParts: null,
+        planNotices: null,
+      });
       persistJobsSnapshot(jobsRef.current);
       const failure = String(error);
       if (/truncated/i.test(failure)) {
@@ -1891,10 +2517,38 @@ export default function AudioAdjusterTool() {
 
   const runAll = async () => {
     if (running) return;
-    const pending = jobsRef.current.filter((job) => job.status === "pending");
+    const pending = jobsRef.current.filter(
+      (job) => job.status === "pending" && job.fileAttached,
+    );
     if (pending.length === 0) {
       log("nothing pending — add files or clear finished ones");
       return;
+    }
+    const invalidJob =
+      formatRef.current === "aac"
+        ? pending.find(
+            (job) =>
+              job.customDurations !== null &&
+              job.metaDuration !== null &&
+              !analyzeCustomSplit(job.metaDuration, job.customDurations).valid,
+          )
+        : undefined;
+    if (invalidJob) {
+      log(
+        `${invalidJob.file.name}: custom split is invalid — fix the highlighted part before processing`,
+      );
+      return;
+    }
+    // Freeze the split plan at Process queue. The controls are also disabled
+    // while running, and stored parts keep the persisted frozen plan on resume.
+    const targetSeconds = partMinutesRef.current * 60;
+    const planSnapshots = new Map<string, ProcessPlanSnapshot>();
+    for (const job of pending) {
+      planSnapshots.set(job.id, {
+        customDurations: job.customDurations ? [...job.customDurations] : null,
+        targetSeconds,
+        partMinutes: partMinutesRef.current,
+      });
     }
     // Drop the previous run's preview and download URLs before exporting. A
     // mounted <video>/<audio> keeps a decoder, an open file and its read-ahead
@@ -1939,7 +2593,16 @@ export default function AudioAdjusterTool() {
     try {
       for (let index = 0; index < pending.length; index += 1) {
         const job = pending[index];
-        await processJob(job);
+        const snapshot =
+          planSnapshots.get(job.id) ??
+          ({
+            customDurations: job.customDurations
+              ? [...job.customDurations]
+              : null,
+            targetSeconds,
+            partMinutes: partMinutesRef.current,
+          } satisfies ProcessPlanSnapshot);
+        await processJob(job, snapshot);
         // One worker per job, not one per queue click: a queue can hold the
         // same file twice (e.g. 100% and 150%), and carrying the first job's
         // encoder worker, cached input index and native codec state into the
@@ -1971,7 +2634,9 @@ export default function AudioAdjusterTool() {
     const next = gainRef.current;
     commit(
       jobsRef.current.map((job) =>
-        job.status === "pending" && job.outParts.length === 0
+        job.status === "pending" &&
+        job.fileAttached &&
+        job.outParts.length === 0
           ? { ...job, gain: next }
           : job,
       ),
@@ -2193,6 +2858,192 @@ export default function AudioAdjusterTool() {
     );
   };
 
+  const toggleCustomSplit = (id: string) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (!job || isSplitLocked(job, running)) return;
+    const enabling = job.customDurations === null;
+    const next = enabling
+      ? initializeCustomDurations(
+          job.metaDuration ?? 0,
+          partMinutesRef.current * 60,
+        )
+      : null;
+    patch(id, { customDurations: next, plannedParts: null, planNotices: null });
+    setDurationDrafts((prev) => {
+      const copy = { ...prev };
+      if (next) copy[id] = next.map(formatDurationInput);
+      else delete copy[id];
+      return copy;
+    });
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    persistJobsSnapshot(jobsRef.current);
+    log(
+      enabling
+        ? `${job.file.name}: custom split enabled — ${
+            next && next.length > 0
+              ? `${next.length} editable part${
+                  next.length === 1 ? "" : "s"
+                } + final remainder`
+              : "one part (final remainder); use Add part to split it"
+          }`
+        : `${job.file.name}: custom split off — using global part length (${partMinutesRef.current} min)`,
+    );
+  };
+
+  const commitCustomDuration = (
+    id: string,
+    index: number,
+    rawOverride?: string,
+  ) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (
+      !job ||
+      job.customDurations === null ||
+      index < 0 ||
+      index >= job.customDurations.length ||
+      isSplitLocked(job, running)
+    ) {
+      return;
+    }
+    // Prefer the box's live value at blur/Enter; relying only on React state
+    // could read the previous draft if input and blur happen in one task.
+    const rawDraft = rawOverride ?? durationDrafts[id]?.[index];
+    if (rawDraft === undefined) return;
+    const parsed = parseDurationInput(rawDraft);
+    if (parsed === null) {
+      // Keep the previous committed value visible in the box instead of
+      // leaving unparsed text that looks active while Process queue would use
+      // the old duration.
+      const fallback = formatDurationInput(job.customDurations[index]);
+      setDurationDrafts((prev) => {
+        const base =
+          prev[id] ?? job.customDurations!.map(formatDurationInput);
+        const copy = [...base];
+        copy[index] = fallback;
+        return { ...prev, [id]: copy };
+      });
+      setSplitHints((prev) => ({
+        ...prev,
+        [id]: `Part ${
+          index + 1
+        }: enter a duration like 45:00 or 1:30:00 (minimum ${MIN_PART_SECONDS}s) — kept ${fallback}.`,
+      }));
+      return;
+    }
+    const next = job.customDurations.map((value, partIndex) =>
+      partIndex >= index ? parsed : value,
+    );
+    patch(id, { customDurations: next });
+    setDurationDrafts((prev) => ({
+      ...prev,
+      [id]: next.map(formatDurationInput),
+    }));
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    persistJobsSnapshot(jobsRef.current);
+    log(
+      `${job.file.name}: part ${index + 1} set to ${formatDurationInput(
+        parsed,
+      )}${
+        next.length > index + 1
+          ? ` — later part boxes updated (${index + 2}–${next.length})`
+          : ""
+      }; final part takes the remainder`,
+    );
+  };
+
+  const addCustomPart = (id: string) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (!job || job.customDurations === null || isSplitLocked(job, running)) {
+      return;
+    }
+    const current = job.customDurations;
+    if (current.length >= MAX_CUSTOM_PARTS - 1) {
+      setSplitHints((prev) => ({
+        ...prev,
+        [id]: `Maximum ${MAX_CUSTOM_PARTS} parts per file.`,
+      }));
+      return;
+    }
+    const dur = job.metaDuration;
+    let newValue: number;
+    if (dur !== null && Number.isFinite(dur) && dur > 0) {
+      const cursor = current.reduce((sum, value) => sum + value, 0);
+      const remaining = dur - cursor;
+      if (remaining < 2 * MIN_PART_SECONDS - 0.05) {
+        setSplitHints((prev) => ({
+          ...prev,
+          [id]:
+            remaining <= 0.05
+              ? "Cannot add a part: no time remains — shorten a part first."
+              : `Cannot add a part: only ${formatDurationInput(
+                  remaining,
+                )} remains (minimum ${MIN_PART_SECONDS}s per part).`,
+        }));
+        return;
+      }
+      newValue = Math.max(MIN_PART_SECONDS, Math.floor(remaining / 2));
+    } else {
+      newValue =
+        current.length > 0
+          ? current[current.length - 1]
+          : Math.round(partMinutesRef.current * 60);
+    }
+    const next = [...current, newValue];
+    patch(id, { customDurations: next });
+    setDurationDrafts((prev) => ({
+      ...prev,
+      [id]: next.map(formatDurationInput),
+    }));
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    persistJobsSnapshot(jobsRef.current);
+    log(
+      `${job.file.name}: added part ${next.length} (${formatDurationInput(
+        newValue,
+      )}) — new final part takes the remaining duration`,
+    );
+  };
+
+  const removeLastCustomPart = (id: string) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (
+      !job ||
+      job.customDurations === null ||
+      job.customDurations.length === 0 ||
+      isSplitLocked(job, running)
+    ) {
+      return;
+    }
+    const next = job.customDurations.slice(0, -1);
+    patch(id, { customDurations: next });
+    setDurationDrafts((prev) => ({
+      ...prev,
+      [id]: next.map(formatDurationInput),
+    }));
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    persistJobsSnapshot(jobsRef.current);
+    log(
+      `${job.file.name}: removed last part — ${next.length + 1} part${
+        next.length + 1 === 1 ? "" : "s"
+      } remain; final part takes the remaining duration`,
+    );
+  };
+
   const removeJob = (id: string) => {
     const job = jobsRef.current.find((item) => item.id === id);
     if (job) {
@@ -2200,6 +3051,17 @@ export default function AudioAdjusterTool() {
       void deleteStoredJob(job.id);
     }
     commit(jobsRef.current.filter((item) => item.id !== id));
+    setDurationDrafts((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    delete planPreviewRequestedRef.current[id];
     persistJobsSnapshot(jobsRef.current);
   };
 
@@ -2288,7 +3150,19 @@ export default function AudioAdjusterTool() {
     }
   };
 
-  const pendingCount = jobs.filter((job) => job.status === "pending").length;
+  const pendingAttachedJobs = jobs.filter(
+    (job) => job.status === "pending" && job.fileAttached,
+  );
+  const pendingCount = pendingAttachedJobs.length;
+  // MP3 always exports one file, so custom split errors only block AAC runs.
+  const invalidSplitJobs = pendingAttachedJobs.filter(
+    (job) =>
+      format === "aac" &&
+      job.customDurations !== null &&
+      job.metaDuration !== null &&
+      !analyzeCustomSplit(job.metaDuration, job.customDurations).valid,
+  );
+  const splitBlocked = invalidSplitJobs.length > 0;
   const outputTotals = jobs.reduce(
     (acc, job) => {
       for (const part of job.outParts) {
@@ -2361,24 +3235,28 @@ export default function AudioAdjusterTool() {
           <p className="mt-4 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
             AAC streams the input in small blocks, so decoded memory stays flat
             and long files are written as parts instead of being skipped. The
-            part length is adjustable above; each file is encoded by one
-            background worker that muxes straight into device storage
-            (IndexedDB, in small chunks). The worker is released when the file
-            finishes, and stored parts survive a page reload in the same tab —
-            so after a crash reload the finished parts stay previewable and
-            downloadable, and re-adding the same source file resumes an
-            interrupted export from its next unfinished part. Opening a new tab
-            or pressing Clear finished removes the stored parts. Parts are read
-            back one at a time for preview or download — no finished part is
-            ever held whole in RAM. The last part log line before a crash
-            reload stays in the log so you can copy it. The limit below
-            applies only to whole-file decoding — MP3 and the automatic
-            fallback: <strong>{maxDecodedMb} MB decoded PCM</strong>{" "}
-            (~{minutesForLimit(maxDecodedMb)} min at 44.1 kHz stereo). Decoded
-            size is duration × channels; a 5.1 file uses ~3× the memory of stereo
-            at the same length. That whole-file limit exists because a 28:00
-            stereo file needs ~565 MB of PCM, which is already past what the
-            iPhone decoder can hold.
+            global part length applies to files in global mode; each file can
+            also enable a custom split with its own mm:ss duration boxes (editing
+            a box copies that length to later boxes, and the final part takes the
+            remaining time). Each file is encoded by one background worker that
+            muxes straight into device storage (IndexedDB, in small chunks). The
+            worker is released when the file finishes, and stored parts survive
+            a page reload, crash auto-reload, and opening a new tab — so the
+            finished parts stay previewable and downloadable, and re-adding the
+            same source file resumes an interrupted export from its next
+            unfinished part using its frozen saved split plan. Custom splits are
+            locked once a job starts or has stored parts; use Remove or Clear
+            finished to delete stored parts. Parts are read back one at a time
+            for preview or download — no finished part is ever held whole in
+            RAM. The last part log line before a crash reload stays in the log
+            so you can copy it. The limit below applies only to whole-file
+            decoding — MP3 and the automatic fallback:{" "}
+            <strong>{maxDecodedMb} MB decoded PCM</strong> (~{minutesForLimit(
+              maxDecodedMb,
+            )} min at 44.1 kHz stereo). Decoded size is duration × channels; a
+            5.1 file uses ~3× the memory of stereo at the same length. That
+            whole-file limit exists because a 28:00 stereo file needs ~565 MB of
+            PCM, which is already past what the iPhone decoder can hold.
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
             <label htmlFor="decoded-limit">Decoded limit (MB)</label>
@@ -2527,7 +3405,12 @@ export default function AudioAdjusterTool() {
             <button
               type="button"
               onClick={() => void runAll()}
-              disabled={running || pendingCount === 0}
+              disabled={running || pendingCount === 0 || splitBlocked}
+              title={
+                splitBlocked
+                  ? "Fix the highlighted custom split error before processing"
+                  : undefined
+              }
               className={buttonClass}
             >
               {running
@@ -2606,136 +3489,486 @@ export default function AudioAdjusterTool() {
             </p>
           ) : (
             <ul className="mt-3 space-y-2">
-              {jobs.map((job) => (
-                <li
-                  key={job.id}
-                  className="rounded-lg border border-white/10 bg-black/30 p-3"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-white/80">
-                        {job.file.name}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-white/40">
-                        {job.metaDuration !== null
-                          ? secondsToClock(job.metaDuration)
-                          : "duration ?"}
-                        {job.sampleRate !== null || job.channels !== null
-                          ? ` · ${describeSourceAudio(
-                              job.sampleRate,
-                              job.channels,
-                            )}`
-                          : ""}
-                        {job.estPcmMb !== null
-                          ? ` · ~${job.estPcmMb.toFixed(0)} MB decoded`
-                          : ""}
-                        {job.outParts.length > 0
-                          ? ` · out ${outputSummary(job.outParts)}`
-                          : ""}
-                        {job.status === "pending"
-                          ? ` · gain ${Math.round(job.gain * 100)}%`
-                          : job.outGain !== null
-                            ? ` · baked ${Math.round(job.outGain * 100)}%`
+              {jobs.map((job) => {
+                const splitLocked = isSplitLocked(job, running);
+                const custom = job.customDurations;
+                const duration = job.metaDuration;
+                const splitCheck =
+                  custom !== null ? analyzeCustomSplit(duration, custom) : null;
+                const videoKept =
+                  format === "aac" &&
+                  keepVideo &&
+                  job.hasVideo &&
+                  isKeepableVideoCodec(job.videoCodec);
+                const previewKey =
+                  custom !== null && duration !== null && duration > 0
+                    ? customPlanPreviewKey(job, videoKept)
+                    : null;
+                const preview =
+                  previewKey !== null &&
+                  planPreviews[job.id]?.key === previewKey
+                    ? planPreviews[job.id]
+                    : null;
+                const draftList = durationDrafts[job.id];
+                const hint = splitHints[job.id];
+                const editableCustom = custom !== null && !splitLocked;
+                const plannedForView =
+                  job.plannedParts ?? (preview ? preview.parts : null);
+                const noticesForView =
+                  job.planNotices ?? (preview ? preview.notices : null);
+                let lockReason: string | null = null;
+                if (splitLocked) {
+                  if (running) lockReason = "queue is running";
+                  else if (job.status === "partial")
+                    lockReason = "interrupted export has saved parts";
+                  else if (job.status === "done")
+                    lockReason = "export finished";
+                  else if (job.outParts.length > 0)
+                    lockReason = "saved parts exist on device";
+                  else if (job.status === "error" || job.status === "skipped")
+                    lockReason = `job is ${job.status}`;
+                  else lockReason = "split plan is frozen";
+                }
+                return (
+                  <li
+                    key={job.id}
+                    className="rounded-lg border border-white/10 bg-black/30 p-3"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-white/80">
+                          {job.file.name}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-white/40">
+                          {job.metaDuration !== null
+                            ? secondsToClock(job.metaDuration)
+                            : "duration ?"}
+                          {job.sampleRate !== null || job.channels !== null
+                            ? ` · ${describeSourceAudio(
+                                job.sampleRate,
+                                job.channels,
+                              )}`
                             : ""}
-                      </p>
-                      {job.status === "pending" &&
-                      job.outParts.length === 0 ? (
-                        <div className="mt-2 flex items-center gap-2">
-                          <input
-                            type="range"
-                            min={0}
-                            max={200}
-                            step={5}
-                            value={Math.round(job.gain * 100)}
-                            disabled={running}
-                            onChange={(event) =>
-                              setJobGain(job.id, Number(event.target.value))
-                            }
-                            className="w-28 accent-cyan-400 disabled:opacity-40"
-                            aria-label={`Gain for ${job.file.name}`}
-                          />
-                          <span className="font-mono text-[11px] text-white/50">
-                            {Math.round(job.gain * 100)}%
-                          </span>
+                          {job.estPcmMb !== null
+                            ? ` · ~${job.estPcmMb.toFixed(0)} MB decoded`
+                            : ""}
+                          {job.outParts.length > 0
+                            ? ` · out ${outputSummary(job.outParts)}`
+                            : ""}
+                          {job.status === "pending"
+                            ? ` · gain ${Math.round(job.gain * 100)}%`
+                            : job.outGain !== null
+                              ? ` · baked ${Math.round(job.outGain * 100)}%`
+                              : ""}
+                        </p>
+                        {job.status === "pending" &&
+                        job.outParts.length === 0 &&
+                        job.fileAttached ? (
+                          <div className="mt-2 flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={200}
+                              step={5}
+                              value={Math.round(job.gain * 100)}
+                              disabled={running}
+                              onChange={(event) =>
+                                setJobGain(job.id, Number(event.target.value))
+                              }
+                              className="w-28 accent-cyan-400 disabled:opacity-40"
+                              aria-label={`Gain for ${job.file.name}`}
+                            />
+                            <span className="font-mono text-[11px] text-white/50">
+                              {Math.round(job.gain * 100)}%
+                            </span>
+                          </div>
+                        ) : null}
+
+                        <div className="mt-2 rounded-lg border border-white/10 bg-black/20 p-2">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-white/60">
+                            <label
+                              className={`inline-flex items-center gap-1.5 ${
+                                splitLocked
+                                  ? "text-white/35"
+                                  : "cursor-pointer"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={custom !== null}
+                                disabled={splitLocked}
+                                onChange={() => toggleCustomSplit(job.id)}
+                                className="accent-cyan-400 disabled:opacity-40"
+                                aria-label={`Custom split for ${job.file.name}`}
+                              />
+                              Custom split
+                            </label>
+                            {custom === null ? (
+                              <span className="text-white/35">
+                                {splitLocked
+                                  ? "using frozen/global split plan"
+                                  : `using global part length (${partMinutes} min)`}
+                              </span>
+                            ) : (
+                              <span className="text-white/35">
+                                {custom.length === 0
+                                  ? "1 part — final takes all"
+                                  : `${custom.length} editable + final remainder`}
+                              </span>
+                            )}
+                          </div>
+
+                          {editableCustom && splitCheck ? (
+                            <div className="mt-2 space-y-1.5">
+                              {splitCheck.rows.map((row) => {
+                                const estimate =
+                                  row.duration > 0
+                                    ? estimatePartBytes(
+                                        job,
+                                        row.duration,
+                                        videoKept,
+                                      )
+                                    : 0;
+                                const oversized =
+                                  estimate > TARGET_PART_BYTES;
+                                const rawDraft = draftList?.[row.index];
+                                const shownDraft =
+                                  rawDraft !== undefined
+                                    ? rawDraft
+                                    : formatDurationInput(row.duration);
+                                return (
+                                  <div
+                                    key={row.index}
+                                    className="rounded-md border border-white/5 bg-black/30 px-2 py-1.5"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                      <span className="w-11 shrink-0 text-white/50">
+                                        Part {row.index + 1}
+                                      </span>
+                                      {row.isLast ? (
+                                        <span
+                                          className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-white/70"
+                                          aria-label={`Final part duration for ${job.file.name}`}
+                                        >
+                                          {duration !== null
+                                            ? formatDurationInput(row.duration)
+                                            : "remaining"}
+                                        </span>
+                                      ) : (
+                                        <input
+                                          type="text"
+                                          inputMode="text"
+                                          value={shownDraft}
+                                          disabled={splitLocked}
+                                          aria-label={`Part ${row.index + 1} duration for ${job.file.name}`}
+                                          onChange={(event) => {
+                                            const value = event.target.value;
+                                            setDurationDrafts((prev) => {
+                                              const base =
+                                                prev[job.id] ??
+                                                custom.map(formatDurationInput);
+                                              const next = [...base];
+                                              next[row.index] = value;
+                                              return {
+                                                ...prev,
+                                                [job.id]: next,
+                                              };
+                                            });
+                                          }}
+                                          onBlur={(event) =>
+                                            commitCustomDuration(
+                                              job.id,
+                                              row.index,
+                                              event.currentTarget.value,
+                                            )
+                                          }
+                                          onKeyDown={(event) => {
+                                            if (event.key === "Enter") {
+                                              event.preventDefault();
+                                              event.currentTarget.blur();
+                                            }
+                                          }}
+                                          className="w-16 rounded border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-white/80 disabled:opacity-40"
+                                        />
+                                      )}
+                                      <span className="text-white/40">
+                                        {duration !== null
+                                          ? `${secondsToClock(
+                                              row.start,
+                                            )}–${secondsToClock(row.end)}`
+                                          : `${secondsToClock(row.start)}–…`}
+                                        {row.isLast
+                                          ? " · final (remainder)"
+                                          : ""}
+                                      </span>
+                                      {row.duration > 0 ? (
+                                        <span
+                                          className={
+                                            oversized
+                                              ? "text-amber-300"
+                                              : "text-white/35"
+                                          }
+                                        >
+                                          est ~{bytesToMb(estimate)}
+                                          {oversized
+                                            ? " · warning: above ~96 MB test threshold (warning only)"
+                                            : ""}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    {row.error ? (
+                                      <p className="mt-1 text-[11px] text-red-300">
+                                        {row.error}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => addCustomPart(job.id)}
+                                  disabled={
+                                    splitLocked ||
+                                    custom.length >= MAX_CUSTOM_PARTS - 1
+                                  }
+                                  className={buttonClass}
+                                >
+                                  Add part
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeLastCustomPart(job.id)}
+                                  disabled={
+                                    splitLocked || custom.length === 0
+                                  }
+                                  className={buttonClass}
+                                >
+                                  Remove last
+                                </button>
+                                <span className="text-[11px] leading-relaxed text-white/35">
+                                  Boxes are mm:ss or h:mm:ss (bare numbers =
+                                  minutes). Editing a part copies that length to
+                                  later boxes; earlier parts stay put and the final
+                                  part takes the rest. Minimum {MIN_PART_SECONDS}s
+                                  per part.
+                                </span>
+                              </div>
+                              {duration === null ? (
+                                <p className="text-[11px] text-white/40">
+                                  Waiting for media duration…
+                                </p>
+                              ) : null}
+                              {format === "aac" &&
+                              !splitCheck.valid &&
+                              splitCheck.error ? (
+                                <p className="text-[11px] text-red-300">
+                                  Split invalid: {splitCheck.error} — fix it
+                                  before processing.
+                                </p>
+                              ) : null}
+                              {hint ? (
+                                <p className="text-[11px] text-amber-300">
+                                  {hint}
+                                </p>
+                              ) : null}
+                              {format === "mp3" ? (
+                                <p className="text-[11px] text-white/40">
+                                  MP3 exports one file; custom splits apply only
+                                  to AAC output (invalid custom boxes do not
+                                  block MP3).
+                                </p>
+                              ) : null}
+                              {videoKept && !job.fileAttached ? (
+                                <p className="text-[11px] text-white/40">
+                                  Re-add the source file to preview keyframe
+                                  snapping.
+                                </p>
+                              ) : null}
+                              {videoKept && job.fileAttached && preview ? (
+                                preview.loading ? (
+                                  <p className="text-[11px] text-white/40">
+                                    Checking video keyframes…
+                                  </p>
+                                ) : preview.error ? (
+                                  <p className="text-[11px] text-amber-300">
+                                    {preview.error}
+                                  </p>
+                                ) : preview.notices.length > 0 ? (
+                                  <div className="space-y-0.5 text-[11px] text-amber-200/90">
+                                    <p className="text-white/45">
+                                      Video splits snap to keyframes:
+                                    </p>
+                                    {preview.notices.map((notice, i) => (
+                                      <p key={i}>{notice}</p>
+                                    ))}
+                                    {preview.parts.length > 0 ? (
+                                      <p className="text-white/40">
+                                        Actual:{" "}
+                                        {preview.parts
+                                          .map(
+                                            (part, i) =>
+                                              `Part ${i + 1} ${secondsToClock(
+                                                part.start,
+                                              )}–${secondsToClock(part.end)}`,
+                                          )
+                                          .join(" · ")}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <p className="text-[11px] text-white/35">
+                                    Video boundaries already line up with
+                                    keyframes.
+                                  </p>
+                                )
+                              ) : null}
+                            </div>
+                          ) : (
+                            <div className="mt-1.5 text-[11px]">
+                              {splitLocked ? (
+                                <p className="text-white/45">
+                                  Split locked
+                                  {lockReason ? ` — ${lockReason}` : ""}.
+                                  {custom !== null
+                                    ? " The custom split plan is frozen with the saved parts; remove this job to discard its parts and change splits."
+                                    : " Resumed/queued jobs keep their saved split plan; changing the global part length will not alter saved parts."}
+                                </p>
+                              ) : null}
+                              {!editableCustom &&
+                              custom !== null &&
+                              splitCheck ? (
+                                <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-white/45">
+                                  {splitCheck.rows.map((row) => (
+                                    <span key={row.index}>
+                                      Part {row.index + 1}:{" "}
+                                      {secondsToClock(row.start)}–
+                                      {duration !== null
+                                        ? secondsToClock(row.end)
+                                        : "…"}
+                                      {row.isLast ? " (final)" : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {plannedForView &&
+                              plannedForView.length > 0 ? (
+                                <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-white/50">
+                                  {plannedForView.map((part, i) => (
+                                    <span key={i}>
+                                      Part {i + 1}:{" "}
+                                      {secondsToClock(part.start)}–
+                                      {secondsToClock(part.end)}
+                                      {job.outParts.find(
+                                        (output) => output.index === i,
+                                      )
+                                        ? ` · ${bytesToMb(
+                                            job.outParts.find(
+                                              (output) => output.index === i,
+                                            )!.size,
+                                          )}`
+                                        : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {noticesForView && noticesForView.length > 0 ? (
+                                <div className="mt-1 space-y-0.5 text-amber-200/80">
+                                  {noticesForView.map((notice, i) => (
+                                    <p key={i}>{notice}</p>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {!splitLocked && custom !== null && hint ? (
+                                <p className="mt-1 text-amber-300">{hint}</p>
+                              ) : null}
+                            </div>
+                          )}
                         </div>
-                      ) : null}
-                      {job.hasVideo ? (
-                        <p
-                          className={`mt-1 text-[11px] ${
-                            format === "aac" &&
+
+                        {job.hasVideo ? (
+                          <p
+                            className={`mt-1 text-[11px] ${
+                              format === "aac" &&
+                              keepVideo &&
+                              isKeepableVideoCodec(job.videoCodec)
+                                ? "text-emerald-300"
+                                : "text-amber-300"
+                            }`}
+                          >
+                            {format === "aac" &&
                             keepVideo &&
                             isKeepableVideoCodec(job.videoCodec)
-                              ? "text-emerald-300"
-                              : "text-amber-300"
+                              ? `Video (${job.videoCodec}) is copied unchanged into the MP4.`
+                              : format === "aac" && keepVideo
+                                ? `Video codec ${
+                                    job.videoCodec ?? "unknown"
+                                  } can't be kept — this will be an audio-only M4A.`
+                                : "Video track detected — this export keeps audio only."}
+                          </p>
+                        ) : null}
+                        <p
+                          className={`mt-1 text-[11px] ${
+                            job.status === "error"
+                              ? "text-red-300"
+                              : job.status === "skipped" ||
+                                  job.status === "partial"
+                                ? "text-amber-300"
+                                : job.status === "done"
+                                  ? "text-emerald-300"
+                                  : "text-white/50"
                           }`}
                         >
-                          {format === "aac" &&
-                          keepVideo &&
-                          isKeepableVideoCodec(job.videoCodec)
-                            ? `Video (${job.videoCodec}) is copied unchanged into the MP4.`
-                            : format === "aac" && keepVideo
-                              ? `Video codec ${
-                                  job.videoCodec ?? "unknown"
-                                } can't be kept — this will be an audio-only M4A.`
-                              : "Video track detected — this export keeps audio only."}
+                          {job.message}
                         </p>
-                      ) : null}
-                      <p
-                        className={`mt-1 text-[11px] ${
-                          job.status === "error"
-                            ? "text-red-300"
-                            : job.status === "skipped" ||
-                                job.status === "partial"
-                              ? "text-amber-300"
-                              : job.status === "done"
-                                ? "text-emerald-300"
-                                : "text-white/50"
-                        }`}
-                      >
-                        {job.message}
-                      </p>
-                      {job.status === "encoding" ? (
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                        {job.status === "encoding" ? (
+                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full bg-cyan-400 transition-[width]"
+                              style={{
+                                width: `${Math.round(job.progress * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        {job.outParts.map((part) => (
                           <div
-                            className="h-full bg-cyan-400 transition-[width]"
-                            style={{ width: `${Math.round(job.progress * 100)}%` }}
-                          />
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      {job.outParts.map((part) => (
-                        <div key={part.index} className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => void showPreview(job, part)}
-                            className="rounded-md bg-white/5 px-2 py-1 text-[11px] text-white/70 hover:bg-white/10"
+                            key={part.index}
+                            className="flex items-center gap-1"
                           >
-                            Preview
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void downloadPart(job, part)}
-                            className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
-                          >
-                            {part.count > 1
-                              ? `Part ${part.index + 1}`
-                              : "Download"}
-                          </button>
-                        </div>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => removeJob(job.id)}
-                        disabled={running}
-                        className="text-[11px] text-white/40 hover:text-white/80 disabled:opacity-40"
-                      >
-                        Remove
-                      </button>
+                            <button
+                              type="button"
+                              onClick={() => void showPreview(job, part)}
+                              className="rounded-md bg-white/5 px-2 py-1 text-[11px] text-white/70 hover:bg-white/10"
+                            >
+                              Preview
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void downloadPart(job, part)}
+                              className="rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                            >
+                              {part.count > 1
+                                ? `Part ${part.index + 1}`
+                                : "Download"}
+                            </button>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => removeJob(job.id)}
+                          disabled={running}
+                          className="text-[11px] text-white/40 hover:text-white/80 disabled:opacity-40"
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           )}
 
@@ -2793,8 +4026,9 @@ export default function AudioAdjusterTool() {
               being skipped; video files split at keyframes. Set Part length to a
               small value to force a quick multi-part run: each finished part is
               streamed straight to device storage and can be previewed or
-              downloaded on its own. A page reload in the same tab keeps the
-              stored parts and restores the queue; a new tab clears them. If the
+              downloaded on its own. A page reload, crash auto-reload, or a new
+              tab keeps the stored parts and restores the queue (and custom split
+              drafts). If the
               tab crashes mid-run, re-add the same source file after the reload
               to resume from the next unfinished part. After a long run, press{" "}
               <strong className="text-white/80">Reload page</strong> before the
