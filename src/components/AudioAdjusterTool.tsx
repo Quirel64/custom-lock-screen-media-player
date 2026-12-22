@@ -13,6 +13,9 @@ import {
   type VideoCodec,
 } from "mediabunny";
 import { encodeAacPart, type PlannedPart } from "../lib/aacEncode";
+import VisualSplitEditor, {
+  type VisualSplitEditorHandle,
+} from "./VisualSplitEditor";
 import {
   IndexedPartWriter,
   PARTS_CHUNK_BYTES,
@@ -1412,6 +1415,17 @@ export default function AudioAdjusterTool() {
     typeof document !== "undefined" && document.visibilityState === "hidden",
   );
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [editorJobId, setEditorJobId] = useState<string | null>(null);
+  const editorRef = useRef<VisualSplitEditorHandle | null>(null);
+
+  const closeVisualEditor = () => {
+    editorRef.current?.shutdown();
+    setEditorJobId(null);
+  };
+
+  const shutdownVisualEditor = () => {
+    editorRef.current?.shutdown();
+  };
   const [logs, setLogs] = useState<string[]>(() => loadPersistedLogs());
   // In-progress text for the per-part mm:ss boxes, keyed by job id. Edits are
   // committed on blur/Enter (and saved to device storage immediately).
@@ -1588,8 +1602,11 @@ export default function AudioAdjusterTool() {
   }, []);
 
   // Preview keyframe snapping for pending custom-split video jobs. A cache key
-  // prevents recomputing while the same queue still has progress updates.
+  // prevents recomputing while the same queue still has progress updates; a
+  // short debounce keeps timeline drags from opening the video index on every
+  // second step.
   useEffect(() => {
+    const timers: number[] = [];
     for (const job of jobs) {
       if (
         job.status !== "pending" ||
@@ -1610,54 +1627,82 @@ export default function AudioAdjusterTool() {
         isKeepableVideoCodec(job.videoCodec);
       const key = customPlanPreviewKey(job, videoKeyframes);
       if (planPreviewRequestedRef.current[job.id] === key) continue;
-      planPreviewRequestedRef.current[job.id] = key;
       const custom = [...job.customDurations];
       const duration = job.metaDuration;
+      const requestKey = key;
+      const start = () => {
+        planPreviewRequestedRef.current[job.id] = requestKey;
+        if (videoKeyframes) {
+          setPlanPreviews((prev) => ({
+            ...prev,
+            [job.id]: { key: requestKey, parts: [], notices: [], loading: true },
+          }));
+          void previewCustomPlan(job.file, duration, custom, true)
+            .then((result) => {
+              if (planPreviewRequestedRef.current[job.id] !== requestKey) {
+                return;
+              }
+              setPlanPreviews((prev) => ({
+                ...prev,
+                [job.id]: {
+                  key: requestKey,
+                  parts: result.parts,
+                  notices: result.notices,
+                },
+              }));
+            })
+            .catch((error) => {
+              if (planPreviewRequestedRef.current[job.id] !== requestKey) {
+                return;
+              }
+              setPlanPreviews((prev) => ({
+                ...prev,
+                [job.id]: {
+                  key: requestKey,
+                  parts: [],
+                  notices: [],
+                  error: `Could not preview keyframe snapping: ${String(error)}`,
+                },
+              }));
+            });
+        } else {
+          void planParts({ duration, videoTrack: null, customDurations: custom })
+            .then((result) => {
+              if (planPreviewRequestedRef.current[job.id] !== requestKey) {
+                return;
+              }
+              setPlanPreviews((prev) => ({
+                ...prev,
+                [job.id]: {
+                  key: requestKey,
+                  parts: result.parts,
+                  notices: result.notices,
+                },
+              }));
+            })
+            .catch(() => {
+              /* audio-only preview cannot fail in practice */
+            });
+        }
+      };
       if (videoKeyframes) {
-        setPlanPreviews((prev) => ({
-          ...prev,
-          [job.id]: { key, parts: [], notices: [], loading: true },
-        }));
-        void previewCustomPlan(job.file, duration, custom, true)
-          .then((result) => {
-            setPlanPreviews((prev) => ({
-              ...prev,
-              [job.id]: {
-                key,
-                parts: result.parts,
-                notices: result.notices,
-              },
-            }));
-          })
-          .catch((error) => {
-            setPlanPreviews((prev) => ({
-              ...prev,
-              [job.id]: {
-                key,
-                parts: [],
-                notices: [],
-                error: `Could not preview keyframe snapping: ${String(error)}`,
-              },
-            }));
-          });
+        timers.push(window.setTimeout(start, 180));
       } else {
-        void planParts({ duration, videoTrack: null, customDurations: custom })
-          .then((result) => {
-            setPlanPreviews((prev) => ({
-              ...prev,
-              [job.id]: {
-                key,
-                parts: result.parts,
-                notices: result.notices,
-              },
-            }));
-          })
-          .catch(() => {
-            /* audio-only preview cannot fail in practice */
-          });
+        start();
       }
     }
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
   }, [jobs, format, keepVideo]);
+
+  // A running queue must not keep the original-source preview player mounted.
+  useEffect(() => {
+    if (running) {
+      editorRef.current?.shutdown();
+      setEditorJobId(null);
+    }
+  }, [running]);
 
   const addFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -2616,6 +2661,8 @@ export default function AudioAdjusterTool() {
     releasePreviewUrl();
     releaseTransientDownloadUrl();
     setPreview(null);
+    shutdownVisualEditor();
+    setEditorJobId(null);
     setRunning(true);
     // Terminate any worker left over from a previous run and let React unmount
     // the old preview element before the first part is encoded, so the new run
@@ -2797,6 +2844,8 @@ export default function AudioAdjusterTool() {
     }
     releasePreviewUrl();
     setPreview(null);
+    shutdownVisualEditor();
+    setEditorJobId(null);
     releaseTransientDownloadUrlSoon();
     const blob = await readStoredPart(job.id, part);
     if (!blob) {
@@ -2967,6 +3016,18 @@ export default function AudioAdjusterTool() {
     );
   };
 
+  const setDurationDraft = (id: string, index: number, value: string) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    const custom = job?.customDurations;
+    if (!job || custom === null || custom === undefined) return;
+    setDurationDrafts((prev) => {
+      const base = prev[id] ?? custom.map(formatDurationInput);
+      const next = [...base];
+      next[index] = value;
+      return { ...prev, [id]: next };
+    });
+  };
+
   const commitCustomDuration = (
     id: string,
     index: number,
@@ -3117,12 +3178,74 @@ export default function AudioAdjusterTool() {
     );
   };
 
+  /**
+   * Timeline edits (drag, set at playhead, insert, delete) replace the explicit
+   * part lengths directly. Only the two parts around a moved boundary change;
+   * later boundaries stay where they were placed. Live drag updates skip
+   * logging and storage until the pointer is released.
+   */
+  const applyTimelineDurations = (
+    id: string,
+    next: number[],
+    message: string | null,
+    persist: boolean,
+  ) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (
+      !job ||
+      job.customDurations === null ||
+      isSplitLocked(job, running)
+    ) {
+      return;
+    }
+    patch(id, { customDurations: next });
+    setDurationDrafts((prev) => ({
+      ...prev,
+      [id]: next.map(formatDurationInput),
+    }));
+    setSplitHints((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    if (message) log(`${job.file.name}: ${message}`);
+    if (persist) persistJobsSnapshot(jobsRef.current);
+  };
+
+  const openVisualEditor = (id: string) => {
+    const job = jobsRef.current.find((item) => item.id === id);
+    if (
+      !job ||
+      running ||
+      isSplitLocked(job, running) ||
+      !job.fileAttached ||
+      job.metaDuration === null ||
+      !(job.metaDuration > 0)
+    ) {
+      return;
+    }
+    if (job.customDurations === null) {
+      toggleCustomSplit(id);
+    }
+    if (previewMediaRef.current || previewUrlRef.current) {
+      log(
+        `${job.file.name}: closing the open preview to free its part before opening the timeline editor`,
+      );
+    }
+    releasePreviewUrl();
+    setPreview(null);
+    releaseTransientDownloadUrlSoon();
+    editorRef.current?.shutdown();
+    setEditorJobId(id);
+  };
+
   const removeJob = (id: string) => {
     const job = jobsRef.current.find((item) => item.id === id);
     if (job) {
       releaseJobUrls(job);
       void deleteStoredJob(job.id);
     }
+    if (editorJobId === id) closeVisualEditor();
     commit(jobsRef.current.filter((item) => item.id !== id));
     setDurationDrafts((prev) => {
       const copy = { ...prev };
@@ -3247,9 +3370,37 @@ export default function AudioAdjusterTool() {
     },
     { bytes: 0, parts: 0, stored: 0 },
   );
+  const editorJob =
+    editorJobId !== null
+      ? jobs.find((job) => job.id === editorJobId) ?? null
+      : null;
+  const editorSplitCheck =
+    editorJob && editorJob.customDurations !== null
+      ? analyzeCustomSplit(editorJob.metaDuration, editorJob.customDurations)
+      : null;
+  const editorVideoKept =
+    editorJob !== null &&
+    format === "aac" &&
+    keepVideo &&
+    editorJob.hasVideo &&
+    isKeepableVideoCodec(editorJob.videoCodec);
+  const editorPreviewKey =
+    editorJob &&
+    editorJob.customDurations !== null &&
+    editorJob.metaDuration !== null &&
+    editorJob.metaDuration > 0
+      ? customPlanPreviewKey(editorJob, editorVideoKept)
+      : null;
+  const editorPreview =
+    editorJob && editorPreviewKey !== null
+      ? planPreviews[editorJob.id]?.key === editorPreviewKey
+        ? planPreviews[editorJob.id]
+        : null
+      : null;
 
   return (
-    <div className="grid min-w-0 grid-cols-1 gap-6 overflow-x-hidden lg:grid-cols-[1.05fr_0.95fr]">
+    <>
+      <div className="grid min-w-0 grid-cols-1 gap-6 overflow-x-hidden lg:grid-cols-[1.05fr_0.95fr]">
       <div className="min-w-0 space-y-5">
         <section className="rounded-2xl border border-white/10 bg-white/5 p-5">
           <h2 className="text-sm font-semibold text-white/80">
@@ -3689,6 +3840,19 @@ export default function AudioAdjusterTool() {
                                   : `${custom.length} editable + final remainder`}
                               </span>
                             )}
+                            {!splitLocked &&
+                            job.fileAttached &&
+                            duration !== null &&
+                            duration > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => openVisualEditor(job.id)}
+                                title="Open the timeline and source preview to place split points visually"
+                                className="ml-auto rounded-md border border-cyan-400/30 bg-cyan-500/15 px-2 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                              >
+                                Timeline editor
+                              </button>
+                            ) : null}
                           </div>
 
                           {editableCustom && splitCheck ? (
@@ -3734,20 +3898,13 @@ export default function AudioAdjusterTool() {
                                           value={shownDraft}
                                           disabled={splitLocked}
                                           aria-label={`Part ${row.index + 1} duration for ${job.file.name}`}
-                                          onChange={(event) => {
-                                            const value = event.target.value;
-                                            setDurationDrafts((prev) => {
-                                              const base =
-                                                prev[job.id] ??
-                                                custom.map(formatDurationInput);
-                                              const next = [...base];
-                                              next[row.index] = value;
-                                              return {
-                                                ...prev,
-                                                [job.id]: next,
-                                              };
-                                            });
-                                          }}
+                                          onChange={(event) =>
+                                            setDurationDraft(
+                                              job.id,
+                                              row.index,
+                                              event.target.value,
+                                            )
+                                          }
                                           onBlur={(event) =>
                                             commitCustomDuration(
                                               job.id,
@@ -4171,6 +4328,59 @@ export default function AudioAdjusterTool() {
           )}
         </div>
       </div>
-    </div>
+      </div>
+      {editorJob &&
+      editorJob.customDurations !== null &&
+      editorJob.metaDuration !== null &&
+      editorJob.metaDuration > 0 &&
+      editorSplitCheck ? (
+        <VisualSplitEditor
+          key={editorJob.id}
+          fileName={editorJob.file.name}
+          file={editorJob.file}
+          duration={editorJob.metaDuration}
+          videoKept={editorVideoKept}
+          format={format}
+          customDurations={editorJob.customDurations}
+          rows={editorSplitCheck.rows}
+          draftValues={editorSplitCheck.rows.map((row, index) =>
+            row.isLast
+              ? formatDurationInput(row.duration)
+              : durationDrafts[editorJob.id]?.[index] ??
+                formatDurationInput(row.duration),
+          )}
+          hint={splitHints[editorJob.id] ?? null}
+          splitError={editorSplitCheck.error}
+          estimates={editorSplitCheck.rows.map((row) =>
+            row.duration > 0
+              ? estimatePartBytes(editorJob, row.duration, editorVideoKept)
+              : 0,
+          )}
+          targetPartBytes={TARGET_PART_BYTES}
+          plannedParts={editorPreview?.parts ?? null}
+          planNotices={editorPreview?.notices ?? null}
+          planLoading={Boolean(editorPreview?.loading)}
+          planError={editorPreview?.error ?? null}
+          planChecked={Boolean(
+            editorPreview && !editorPreview.loading && !editorPreview.error,
+          )}
+          minPartSeconds={MIN_PART_SECONDS}
+          maxParts={MAX_CUSTOM_PARTS}
+          onDraftChange={(index, value) =>
+            setDurationDraft(editorJob.id, index, value)
+          }
+          onCommitDuration={(index, raw) =>
+            commitCustomDuration(editorJob.id, index, raw)
+          }
+          onTimelineChange={(next, message, persist) =>
+            applyTimelineDurations(editorJob.id, next, message, persist)
+          }
+          onAddPart={() => addCustomPart(editorJob.id)}
+          onRemoveLast={() => removeLastCustomPart(editorJob.id)}
+          onClose={closeVisualEditor}
+          ref={editorRef}
+        />
+      ) : null}
+    </>
   );
 }
