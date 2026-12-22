@@ -148,6 +148,31 @@ export class IndexedPartWriter {
   private stored = new Set<number>();
   private totalSize = 0;
   private aborted = false;
+  private cleared = false;
+
+  /**
+   * Delete chunks an earlier, interrupted attempt left for this part. A crash
+   * or reload mid-part never reaches abort(), so without this a retry could
+   * append its chunks to the dead attempt's leftovers and read-back would hand
+   * out a corrupt part.
+   */
+  private async ensureCleared(): Promise<void> {
+    if (this.cleared) return;
+    this.cleared = true;
+    try {
+      const db = await openPartsDb();
+      try {
+        await deleteChunks(
+          db,
+          partRange(this.sessionId, this.jobId, this.partIndex),
+        );
+      } finally {
+        db.close();
+      }
+    } catch {
+      /* nothing stored yet or storage is gone */
+    }
+  }
 
   constructor(
     private readonly sessionId: string,
@@ -165,6 +190,7 @@ export class IndexedPartWriter {
     if (!Number.isFinite(position) || position < 0) {
       throw new Error("invalid write position");
     }
+    await this.ensureCleared();
     this.totalSize = Math.max(this.totalSize, position + data.byteLength);
 
     let offset = 0;
@@ -186,8 +212,13 @@ export class IndexedPartWriter {
       offset += take;
     }
 
-    // Commit any grid chunk that is now completely filled.
+    // Commit any grid chunk that is now completely filled, except chunk 0:
+    // the MP4 muxer rewrites the box header at the start of the file during
+    // finalize, so keeping the first 4 MB in RAM until finish() avoids reading
+    // a committed Blob back from IndexedDB. On iOS that read-back can fail
+    // with "The I/O read operation failed." under memory pressure.
     for (const [chunkIndex, chunk] of [...this.pending]) {
+      if (chunkIndex === 0) continue;
       if (
         chunk.ranges.length === 1 &&
         chunk.ranges[0].start === 0 &&
@@ -201,6 +232,9 @@ export class IndexedPartWriter {
 
   /** Flush the remaining (partial) chunks, close the database, return size. */
   async finish(): Promise<number> {
+    if (this.aborted) throw new Error("part writer was aborted");
+    // Even an empty part must clear leftovers from a dead attempt.
+    await this.ensureCleared();
     if (this.totalSize > 0) {
       const lastChunk = Math.floor((this.totalSize - 1) / PARTS_CHUNK_BYTES);
       for (let chunkIndex = 0; chunkIndex <= lastChunk; chunkIndex += 1) {
@@ -361,6 +395,7 @@ export async function readPartBlob(
   jobId: string,
   partIndex: number,
   type = "application/octet-stream",
+  expectedBytes?: number,
 ): Promise<Blob | null> {
   const db = await openPartsDb();
   try {
@@ -385,7 +420,17 @@ export async function readPartBlob(
         parts.push(new Blob([copy], { type: "application/octet-stream" }));
       }
     }
-    return new Blob(parts, { type });
+    const blob = new Blob(parts, { type });
+    if (expectedBytes !== undefined && expectedBytes >= 0) {
+      // Guard against leftover chunks from an interrupted attempt making the
+      // part longer than its recorded size (Safari rejects such a file with
+      // WebKitBlobResource errors); a missing chunk means it is unreadable.
+      if (blob.size < expectedBytes) return null;
+      if (blob.size > expectedBytes) {
+        return blob.slice(0, expectedBytes, type);
+      }
+    }
+    return blob;
   } finally {
     db.close();
   }

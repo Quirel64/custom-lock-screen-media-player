@@ -159,7 +159,7 @@ const MAX_CUSTOM_PARTS = 200;
 // Longest lifetime of the last read-back download URL. The part's chunks stay
 // as disk-backed Blobs, so this is a lightweight reference, but it is still
 // revoked once Safari has had time to save the file.
-const TRANSIENT_URL_MS = 2 * 60 * 1000;
+const TRANSIENT_URL_MS = 5 * 60 * 1000;
 // Auto-preview is only for small results. Previewing reads the whole part back
 // from device storage and hands it to a <video>/<audio>, which starts a decoder
 // and read-ahead; at the end of a multi-part run that extra spike crashed iOS
@@ -945,11 +945,17 @@ async function openStoredPartWriter(
  */
 async function readStoredPart(
   jobId: string,
-  part: { index: number; extension: string },
+  part: { index: number; extension: string; size: number },
 ): Promise<Blob | null> {
   try {
     const type = part.extension === "mp4" ? "video/mp4" : "audio/mp4";
-    return await readPartBlob(PARTS_SESSION_ID, jobId, part.index, type);
+    return await readPartBlob(
+      PARTS_SESSION_ID,
+      jobId,
+      part.index,
+      type,
+      part.size,
+    );
   } catch {
     return null;
   }
@@ -1903,6 +1909,9 @@ export default function AudioAdjusterTool() {
   const processJob = async (job: Job, planSnapshot: ProcessPlanSnapshot) => {
     const appliedGain = job.gain;
     let storedCount = 0;
+    // The part that was being encoded when an error was thrown, for logs and
+    // the retry message. Empty before the first part starts.
+    let activePartLabel = "";
     const hasStoredParts = () =>
       job.outParts.some((part) => part.stored) || storedCount > 0;
 
@@ -2201,6 +2210,7 @@ export default function AudioAdjusterTool() {
       for (let index = 0; index < parts.length; index += 1) {
         const part = parts[index];
         const partLabel = `${job.file.name}: part ${index + 1}/${parts.length}`;
+        activePartLabel = partLabel;
         const alreadySaved = results.find((existing) => existing.index === index);
         if (alreadySaved) {
           lastAudioEnd = Math.max(
@@ -2478,6 +2488,36 @@ export default function AudioAdjusterTool() {
         )} (gain ${Math.round(appliedGain * 100)}%, ${note})`,
       );
     } catch (error) {
+      const failure =
+        error instanceof AacWorkerError
+          ? `${error.name} (${error.stage}): ${error.message}`
+          : String(error);
+      const current = jobsRef.current.find((item) => item.id === job.id);
+      const savedParts = current?.outParts.length ?? 0;
+      if (savedParts > 0) {
+        // Never run the whole-file fallback (which deletes stored parts) after
+        // some parts are already safe on device. A failed later part used to
+        // wipe the whole export and start an MP3 encode that a multi-hour file
+        // usually cannot finish on iOS. Keep the parts, leave the job pending,
+        // and let Process queue retry only the missing parts.
+        const total = current?.plannedParts?.length ?? savedParts;
+        patch(job.id, {
+          status: "pending",
+          progress: Math.min(0.999, savedParts / Math.max(1, total)),
+          message: `${failure}. ${savedParts} saved part${
+            savedParts === 1 ? " is" : "s are"
+          } safe on device; press Process queue to retry the remaining part${
+            total - savedParts === 1 ? "" : "s"
+          }.`,
+        });
+        await persistJobsSnapshot(jobsRef.current);
+        log(
+          `${activePartLabel || job.file.name}: ${failure} — keeping ${savedParts} saved part${
+            savedParts === 1 ? "" : "s"
+          } on device; press Process queue to retry the rest`,
+        );
+        return;
+      }
       createdUrls.forEach((url) => {
         URL.revokeObjectURL(url);
         outputUrlsRef.current.delete(url);
@@ -2489,6 +2529,7 @@ export default function AudioAdjusterTool() {
           /* nothing was stored */
         }
       }
+      const plannedCount = current?.plannedParts?.length ?? 0;
       storedCount = 0;
       patch(job.id, {
         outParts: [],
@@ -2497,7 +2538,6 @@ export default function AudioAdjusterTool() {
         planNotices: null,
       });
       persistJobsSnapshot(jobsRef.current);
-      const failure = String(error);
       if (/truncated/i.test(failure)) {
         patch(job.id, {
           status: "error",
@@ -2506,8 +2546,25 @@ export default function AudioAdjusterTool() {
         log(`${job.file.name}: ${failure}`);
         return;
       }
+      if (plannedCount > 1) {
+        // A split export failed before its first part landed. The whole-file
+        // MP3 fallback decodes the entire source in one go — exactly what
+        // splitting exists to avoid — so keep the job pending and let the
+        // user retry AAC instead of replacing it with a decode that a
+        // multi-hour file cannot survive on iPhone.
+        patch(job.id, {
+          status: "pending",
+          progress: 0,
+          message: `${failure}. Nothing was saved yet; press Process queue to retry the split export.`,
+        });
+        await persistJobsSnapshot(jobsRef.current);
+        log(
+          `${activePartLabel || job.file.name}: ${failure} — no parts saved; MP3 fallback skipped for a split export, press Process queue to retry`,
+        );
+        return;
+      }
       log(
-        `${job.file.name}: AAC export failed (${failure}) — trying MP3 fallback`,
+        `${job.file.name}: AAC export failed (${failure}) — no saved parts yet, trying MP3 fallback`,
       );
       await processJobWholeFile(job, appliedGain, "MP3 fallback");
     } finally {
@@ -2679,6 +2736,22 @@ export default function AudioAdjusterTool() {
     if (url) URL.revokeObjectURL(url);
   };
 
+  /**
+   * Drop the previous download URL after a grace period. iOS can still be
+   * copying the blob into Files (or waiting in the "View" prompt) when the next
+   * part is read; revoking immediately made Safari report
+   * `WebKitBlobResource error 1/4` for the previous part. Keep only the newest
+   * URL plus one short-lived previous one.
+   */
+  const releaseTransientDownloadUrlSoon = (delayMs = 20_000) => {
+    const url = downloadUrlRef.current;
+    downloadUrlRef.current = null;
+    if (!url) return;
+    window.setTimeout(() => {
+      if (downloadUrlRef.current !== url) URL.revokeObjectURL(url);
+    }, delayMs);
+  };
+
   const releaseJobUrls = (job: Job) => {
     for (const part of job.outParts) {
       if (part.url) {
@@ -2724,13 +2797,13 @@ export default function AudioAdjusterTool() {
     }
     releasePreviewUrl();
     setPreview(null);
-    releaseTransientDownloadUrl();
+    releaseTransientDownloadUrlSoon();
     const blob = await readStoredPart(job.id, part);
     if (!blob) {
       log(
         `${job.file.name}: part ${
           part.index + 1
-        } is no longer in device storage — re-run the export.`,
+        } could not be read back from device storage (iOS may have reclaimed it) — remove this file and re-add the source to export it again.`,
       );
       return null;
     }
