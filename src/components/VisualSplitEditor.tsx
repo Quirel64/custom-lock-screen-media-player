@@ -177,6 +177,13 @@ const VisualSplitEditor = forwardRef<
     | { pointerId: number; kind: "pan" }
     | null
   >(null);
+  const autoPanRafRef = useRef<number | null>(null);
+  const pointerClientXRef = useRef(0);
+  const viewStartRef = useRef(0);
+  const viewDurationRef = useRef(0);
+  const applyBoundaryRef = useRef<
+    ((index: number, time: number, finalize: boolean) => number | null) | null
+  >(null);
 
   const markerCount = customDurations.length;
 
@@ -200,6 +207,10 @@ const VisualSplitEditor = forwardRef<
   const viewStartClamped = clampNumber(viewStart, 0, maxViewStart);
   const viewEnd = viewStartClamped + viewDuration;
   const tickInterval = pickTickInterval(viewDuration);
+  // Keep refs in sync for the auto-pan animation frame loop, which needs the
+  // latest view window without restarting the loop on every React render.
+  viewStartRef.current = viewStartClamped;
+  viewDurationRef.current = viewDuration;
 
   // The editor plays the original source file, not an encoded part. Creating
   // an object URL from the File is cheap even for multi-hour sources; the
@@ -382,6 +393,69 @@ const VisualSplitEditor = forwardRef<
     }
     return target;
   };
+  applyBoundaryRef.current = applyBoundary;
+
+  const stopMarkerAutoPan = useCallback(() => {
+    if (autoPanRafRef.current !== null) {
+      window.cancelAnimationFrame(autoPanRafRef.current);
+      autoPanRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => stopMarkerAutoPan, [stopMarkerAutoPan]);
+
+  // While a marker is dragged to the left/right edge of a zoomed timeline,
+  // scroll the view in that direction so long recordings can be edited without
+  // repeatedly dropping the marker, panning, and grabbing it again.
+  const startMarkerAutoPan = () => {
+    if (autoPanRafRef.current !== null) return;
+    let lastTimestamp = performance.now();
+    const tick = (timestamp: number) => {
+      autoPanRafRef.current = null;
+      const drag = dragRef.current;
+      if (!drag || drag.kind !== "marker" || !drag.moved) return;
+      const bar = barRef.current;
+      const vd = viewDurationRef.current;
+      if (!bar || !(vd > 0)) return;
+      const maxStart = Math.max(0, duration - vd);
+      if (!(maxStart > 0.001)) return;
+      const rect = bar.getBoundingClientRect();
+      if (!(rect.width > 0)) return;
+      const edgeZone = Math.max(28, rect.width * 0.09);
+      const x = pointerClientXRef.current;
+      let direction = 0;
+      let intensity = 0;
+      if (x < rect.left + edgeZone && viewStartRef.current > 0.001) {
+        direction = -1;
+        intensity = clampNumber(1 - (x - rect.left) / edgeZone, 0, 1);
+      } else if (
+        x > rect.right - edgeZone &&
+        viewStartRef.current < maxStart - 0.001
+      ) {
+        direction = 1;
+        intensity = clampNumber(1 - (rect.right - x) / edgeZone, 0, 1);
+      }
+      if (direction === 0) return;
+      const dt = Math.min(0.05, Math.max(0, (timestamp - lastTimestamp) / 1000));
+      lastTimestamp = timestamp;
+      // About 22% of the visible window per second at full edge speed: fast
+      // enough to travel, slow enough to stop where intended.
+      const delta = direction * vd * 0.22 * intensity * dt;
+      const nextStart = clampNumber(
+        viewStartRef.current + delta,
+        0,
+        maxStart,
+      );
+      if (Math.abs(nextStart - viewStartRef.current) > 0.0001) {
+        viewStartRef.current = nextStart;
+        setViewStart(nextStart);
+        const time = timeAtClientX(x, bar, nextStart, vd);
+        applyBoundaryRef.current?.(drag.index, time, false);
+      }
+      autoPanRafRef.current = window.requestAnimationFrame(tick);
+    };
+    autoPanRafRef.current = window.requestAnimationFrame(tick);
+  };
 
   const onMarkerPointerDown = (
     event: ReactPointerEvent<HTMLButtonElement>,
@@ -389,6 +463,8 @@ const VisualSplitEditor = forwardRef<
   ) => {
     event.stopPropagation();
     event.preventDefault();
+    stopMarkerAutoPan();
+    pointerClientXRef.current = event.clientX;
     setSelectedMarker(index);
     setNote(null);
     dragRef.current = {
@@ -412,15 +488,17 @@ const VisualSplitEditor = forwardRef<
     if (!drag || drag.kind !== "marker" || drag.pointerId !== event.pointerId) {
       return;
     }
+    pointerClientXRef.current = event.clientX;
     if (!drag.moved && Math.abs(event.clientX - drag.startX) < 4) return;
     drag.moved = true;
     const time = timeAtClientX(
       event.clientX,
       barRef.current,
-      viewStartClamped,
-      viewDuration,
+      viewStartRef.current,
+      viewDurationRef.current,
     );
     applyBoundary(drag.index, time, false);
+    startMarkerAutoPan();
   };
 
   const onMarkerPointerUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
@@ -428,6 +506,7 @@ const VisualSplitEditor = forwardRef<
     if (!drag || drag.kind !== "marker" || drag.pointerId !== event.pointerId) {
       return;
     }
+    stopMarkerAutoPan();
     dragRef.current = null;
     try {
       event.currentTarget.releasePointerCapture(event.pointerId);
@@ -435,11 +514,12 @@ const VisualSplitEditor = forwardRef<
       /* not captured */
     }
     if (drag.moved) {
+      pointerClientXRef.current = event.clientX;
       const time = timeAtClientX(
         event.clientX,
         barRef.current,
-        viewStartClamped,
-        viewDuration,
+        viewStartRef.current,
+        viewDurationRef.current,
       );
       applyBoundary(drag.index, time, true);
     }
@@ -700,12 +780,18 @@ const VisualSplitEditor = forwardRef<
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-3 backdrop-blur-sm sm:p-4"
+      style={{
+        paddingTop: "max(0.75rem, env(safe-area-inset-top))",
+        paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))",
+        paddingLeft: "max(0.75rem, env(safe-area-inset-left))",
+        paddingRight: "max(0.75rem, env(safe-area-inset-right))",
+      }}
       role="dialog"
       aria-modal="true"
       aria-label={`Visual split editor for ${fileName}`}
     >
-      <div className="my-2 w-full max-w-4xl rounded-2xl border border-white/10 bg-[#0a1424] p-3 shadow-2xl sm:my-6 sm:p-5">
+      <div className="my-0 w-full max-w-4xl rounded-2xl border border-white/10 bg-[#0a1424] p-4 shadow-2xl sm:my-4 sm:p-5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-white/90">
@@ -720,7 +806,7 @@ const VisualSplitEditor = forwardRef<
             type="button"
             onClick={onClose}
             aria-label="Close editor"
-            className={actionButtonClass}
+            className="min-h-11 shrink-0 rounded-lg border border-white/15 bg-white/10 px-4 text-sm font-semibold text-white/90 transition hover:bg-white/15 active:bg-white/20"
           >
             Close
           </button>
@@ -1003,13 +1089,17 @@ const VisualSplitEditor = forwardRef<
             ) : null}
 
             {boundaries.map((boundary, index) => {
+              const selected = selectedMarker === index;
+              // Keep the selected marker mounted even if auto-pan or clamping
+              // carries its line out of the visible window mid-drag, so the
+              // captured pointer is not lost.
               if (
-                boundary < viewStartClamped - 0.001 ||
-                boundary > viewEnd + 0.001
+                !selected &&
+                (boundary < viewStartClamped - 0.001 ||
+                  boundary > viewEnd + 0.001)
               ) {
                 return null;
               }
-              const selected = selectedMarker === index;
               const colors = partColors(index);
               return (
                 <button
@@ -1301,7 +1391,7 @@ const VisualSplitEditor = forwardRef<
           </div>
         ) : null}
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 pb-1">
           <p className="text-[11px] leading-relaxed text-white/35">
             Changes apply to the part boxes and saved draft immediately. Playing
             the preview uses the original unadjusted source. Close this editor
@@ -1310,7 +1400,7 @@ const VisualSplitEditor = forwardRef<
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/30"
+            className="min-h-11 shrink-0 rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-5 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-500/30 active:bg-cyan-500/40"
           >
             Done
           </button>
