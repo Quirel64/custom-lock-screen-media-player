@@ -7,6 +7,7 @@ import {
   EncodedPacketSink,
   Input,
   StreamTarget,
+  type EncodedPacket,
   type InputAudioTrack,
   type InputVideoTrack,
   type StreamTargetChunk,
@@ -1141,6 +1142,77 @@ function snapNotice(label: string, target: number, candidate: number): string {
 }
 
 /**
+ * Find the usable video keyframe closest to `target` within [lower, upper].
+ * "Usable" means it keeps every part (including the final remainder) at least
+ * MIN_PART_SECONDS long. Both directions are checked, so a boundary can snap
+ * forwards or backwards, whichever keyframe is nearer. If the keyframe at or
+ * before target is in the protected tail, step backwards; if it is before the
+ * minimum part length, step forwards.
+ */
+async function findNearestUsableKeyframe(
+  sink: EncodedPacketSink,
+  target: number,
+  lower: number,
+  upper: number,
+): Promise<number | null> {
+  const usable = (time: number) =>
+    time >= lower - PLAN_EPS && time <= upper + PLAN_EPS;
+
+  let prev: EncodedPacket | null = await sink.getKeyPacket(target, {
+    metadataOnly: true,
+  });
+  if (!prev) {
+    // Target lies before the first keyframe: walk forward to the first usable
+    // keyframe (there is nothing on the earlier side).
+    let candidate: EncodedPacket | null = await sink.getFirstKeyPacket({
+      metadataOnly: true,
+    });
+    while (candidate && candidate.timestamp < lower - PLAN_EPS) {
+      candidate = await sink.getNextKeyPacket(candidate, {
+        metadataOnly: true,
+      });
+    }
+    return candidate && usable(candidate.timestamp)
+      ? candidate.timestamp
+      : null;
+  }
+
+  // When target lies in the final protected tail, getKeyPacket may return a
+  // keyframe beyond `upper`; step backwards until we reach the allowed range.
+  while (prev && prev.timestamp > upper + PLAN_EPS) {
+    const earlier: number = prev.timestamp - 0.001;
+    if (!(earlier > 0)) {
+      prev = null;
+      break;
+    }
+    prev = await sink.getKeyPacket(earlier, { metadataOnly: true });
+  }
+  if (!prev) return null;
+
+  const before =
+    prev.timestamp >= lower - PLAN_EPS ? prev.timestamp : null;
+
+  // Nearest keyframe after the one at/before target. If prev is earlier than
+  // the minimum part length, skip forward keyframes that are also too early.
+  let next: EncodedPacket | null = await sink.getNextKeyPacket(prev, {
+    metadataOnly: true,
+  });
+  while (
+    prev.timestamp < lower - PLAN_EPS &&
+    next &&
+    next.timestamp < lower - PLAN_EPS
+  ) {
+    next = await sink.getNextKeyPacket(next, { metadataOnly: true });
+  }
+  const after = next && usable(next.timestamp) ? next.timestamp : null;
+
+  if (before === null) return after;
+  if (after === null) return before;
+  // A tie snaps backwards (to the keyframe at/before the requested time).
+  return Math.abs(after - target) < Math.abs(before - target) ? after : before;
+}
+
+/**
  * Split the input into output parts. Audio-only files use exact boundaries;
  * video files use keyframes so every copied video packet can be decoded from
  * the start of its part. Custom splits use their explicit durations (no 96 MB
@@ -1189,28 +1261,12 @@ async function planParts(options: PlanOptions): Promise<PlanResult> {
         break;
       }
       if (sink) {
-        const keyPacket = await sink.getKeyPacket(target, {
-          metadataOnly: true,
-        });
-        let candidate: number | null = null;
-        if (
-          keyPacket &&
-          keyPacket.timestamp >= cursor + MIN_PART_SECONDS - PLAN_EPS &&
-          duration - keyPacket.timestamp >= MIN_PART_SECONDS - PLAN_EPS
-        ) {
-          candidate = keyPacket.timestamp;
-        } else if (keyPacket) {
-          const next = await sink.getNextKeyPacket(keyPacket, {
-            metadataOnly: true,
-          });
-          if (
-            next &&
-            next.timestamp >= cursor + MIN_PART_SECONDS - PLAN_EPS &&
-            duration - next.timestamp >= MIN_PART_SECONDS - PLAN_EPS
-          ) {
-            candidate = next.timestamp;
-          }
-        }
+        const candidate = await findNearestUsableKeyframe(
+          sink,
+          target,
+          cursor + MIN_PART_SECONDS,
+          duration - MIN_PART_SECONDS,
+        );
         if (candidate === null) {
           notices.push(
             `Part ${index + 1} split ${secondsToClock(
@@ -1275,20 +1331,12 @@ async function planParts(options: PlanOptions): Promise<PlanResult> {
       let cursor = 0;
       while (cursor + maxPartSeconds < duration - 1) {
         const target = cursor + maxPartSeconds;
-        const keyPacket = await sink.getKeyPacket(target, {
-          metadataOnly: true,
-        });
-        let candidate: number | null = null;
-        if (keyPacket && keyPacket.timestamp > cursor + MIN_PART_SECONDS) {
-          candidate = keyPacket.timestamp;
-        } else if (keyPacket) {
-          const next = await sink.getNextKeyPacket(keyPacket, {
-            metadataOnly: true,
-          });
-          if (next && next.timestamp > cursor + MIN_PART_SECONDS) {
-            candidate = next.timestamp;
-          }
-        }
+        const candidate = await findNearestUsableKeyframe(
+          sink,
+          target,
+          cursor + MIN_PART_SECONDS,
+          duration - 0.5,
+        );
         if (candidate === null || candidate >= duration - 0.5) break;
         boundaries.push(candidate);
         cursor = candidate;
@@ -3551,7 +3599,7 @@ export default function AudioAdjusterTool() {
           <p className="mt-1 text-[11px] leading-relaxed text-white/35">
             Current: <strong className="text-white/50">{partMinutes} min</strong>.
             Applies to AAC output. Audio-only parts split at exactly this length;
-            video parts split at the nearest earlier keyframe, and a high-bitrate
+            video parts split at the nearest keyframe, and a high-bitrate
             video is capped by size (~96 MB per part) regardless of this value.
             MP3 always exports one file. The value is stored only on this device.
           </p>
@@ -4027,7 +4075,7 @@ export default function AudioAdjusterTool() {
                                 ) : preview.notices.length > 0 ? (
                                   <div className="space-y-0.5 text-[11px] text-amber-200/90">
                                     <p className="text-white/45">
-                                      Video splits snap to keyframes:
+                                      Video splits snap to the nearest keyframe:
                                     </p>
                                     {preview.notices.map((notice, i) => (
                                       <p key={i}>{notice}</p>

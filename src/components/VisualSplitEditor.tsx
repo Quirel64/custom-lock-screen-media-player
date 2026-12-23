@@ -438,9 +438,9 @@ const VisualSplitEditor = forwardRef<
       if (direction === 0) return;
       const dt = Math.min(0.05, Math.max(0, (timestamp - lastTimestamp) / 1000));
       lastTimestamp = timestamp;
-      // About 22% of the visible window per second at full edge speed: fast
+      // About 44% of the visible window per second at full edge speed: fast
       // enough to travel, slow enough to stop where intended.
-      const delta = direction * vd * 0.22 * intensity * dt;
+      const delta = direction * vd * 0.44 * intensity * dt;
       const nextStart = clampNumber(
         viewStartRef.current + delta,
         0,
@@ -806,7 +806,7 @@ const VisualSplitEditor = forwardRef<
             type="button"
             onClick={onClose}
             aria-label="Close editor"
-            className="min-h-11 shrink-0 rounded-lg border border-white/15 bg-white/10 px-4 text-sm font-semibold text-white/90 transition hover:bg-white/15 active:bg-white/20"
+            className="min-h-11 shrink-0 rounded-lg border border-white/15 bg-white/10 px-5 text-base font-semibold leading-none text-white/90 transition hover:bg-white/15 active:bg-white/20"
           >
             Close
           </button>
@@ -1365,7 +1365,9 @@ const VisualSplitEditor = forwardRef<
               <p className="text-amber-300">{planError}</p>
             ) : planNotices && planNotices.length > 0 ? (
               <div className="space-y-0.5 text-amber-200/90">
-                <p className="text-white/45">Video splits snap to keyframes:</p>
+                <p className="text-white/45">
+                  Video splits snap to the nearest keyframe:
+                </p>
                 {planNotices.map((notice, i) => (
                   <p key={i}>{notice}</p>
                 ))}
@@ -1400,7 +1402,7 @@ const VisualSplitEditor = forwardRef<
           <button
             type="button"
             onClick={onClose}
-            className="min-h-11 shrink-0 rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-5 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-500/30 active:bg-cyan-500/40"
+            className="min-h-11 shrink-0 rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-6 text-base font-semibold leading-none text-cyan-100 transition hover:bg-cyan-500/30 active:bg-cyan-500/40"
           >
             Done
           </button>
